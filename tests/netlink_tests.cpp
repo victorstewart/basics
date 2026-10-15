@@ -28,6 +28,7 @@
 #include "networking/pool.h"
 #include "services/filesystem.h"
 #include "networking/netlink.h"
+#include "networking/eth.h"
 #include "networking/veth.h"
 #include "networking/netkit.h"
 #include "networking/guardian.h"
@@ -110,6 +111,66 @@ static struct nlmsghdr *appendFrame(NetlinkMessage& message, uint16_t type, uint
   message.setPayloadLen(offset + alignedLen);
 
   return header;
+}
+
+static struct in6_addr parseIPv6(const char *text)
+{
+  struct in6_addr address = {};
+  if (inet_pton(AF_INET6, text, &address) != 1)
+  {
+    std::abort();
+  }
+  return address;
+}
+
+static void testEthDeviceIPv6AddressAttributeSelection(TestSuite& suite)
+{
+  const struct in6_addr globalBytes = parseIPv6("2001:db8::42");
+  IPAddress global6 = {};
+  EXPECT_TRUE(suite, EthDevice::considerGlobal6AddressAttribute(
+                         IFA_ADDRESS, AF_INET6, &globalBytes, 0, global6));
+  EXPECT_TRUE(suite, global6.equals(IPAddress("2001:db8::42", true)));
+
+  const struct in6_addr linkLocalBytes = parseIPv6("fe80::42");
+  const struct in6_addr ulaBytes = parseIPv6("fd00::42");
+  const struct in6_addr loopbackBytes = parseIPv6("::1");
+  const struct in6_addr unspecifiedBytes = parseIPv6("::");
+  const struct in6_addr multicastBytes = parseIPv6("ff02::1");
+  const struct in6_addr siteLocalBytes = parseIPv6("fec0::42");
+  const struct in6_addr v4MappedBytes = parseIPv6("::ffff:192.0.2.1");
+  const struct in6_addr v4CompatibleBytes = parseIPv6("::192.0.2.1");
+  for (const struct in6_addr *rejected : {&linkLocalBytes, &ulaBytes, &loopbackBytes,
+                                          &unspecifiedBytes, &multicastBytes, &siteLocalBytes,
+                                          &v4MappedBytes, &v4CompatibleBytes})
+  {
+    IPAddress candidate = {};
+    EXPECT_FALSE(suite, EthDevice::considerGlobal6AddressAttribute(
+                            IFA_ADDRESS, AF_INET6, rejected, 0, candidate));
+    EXPECT_TRUE(suite, candidate.isNull());
+  }
+
+  IPAddress wrongAttribute = {};
+  EXPECT_FALSE(suite, EthDevice::considerGlobal6AddressAttribute(
+                          IFA_LOCAL, AF_INET6, &globalBytes, 0, wrongAttribute));
+  EXPECT_TRUE(suite, wrongAttribute.isNull());
+
+  for (uint32_t flags : {uint32_t(IFA_F_TENTATIVE), uint32_t(IFA_F_DADFAILED)})
+  {
+    IPAddress unusable = {};
+    EXPECT_FALSE(suite, EthDevice::considerGlobal6AddressAttribute(
+                            IFA_ADDRESS, AF_INET6, &globalBytes, flags, unusable));
+    EXPECT_TRUE(suite, unusable.isNull());
+  }
+
+  IPAddress deprecated = {};
+  EXPECT_TRUE(suite, EthDevice::considerGlobal6AddressAttribute(
+                         IFA_ADDRESS, AF_INET6, &globalBytes, IFA_F_DEPRECATED, deprecated));
+  EXPECT_TRUE(suite, deprecated.equals(IPAddress("2001:db8::42", true)));
+
+  IPAddress private6 = {};
+  EXPECT_TRUE(suite, EthDevice::considerPrivate6AddressAttribute(
+                         IFA_ADDRESS, AF_INET6, &ulaBytes, 0, private6));
+  EXPECT_TRUE(suite, private6.equals(IPAddress("fd00::42", true)));
 }
 
 static void testLookupAndUpdateRequestBuilders(TestSuite& suite)
@@ -1086,6 +1147,7 @@ int main()
   TestSuite suite;
 
   testLookupAndUpdateRequestBuilders(suite);
+  testEthDeviceIPv6AddressAttributeSelection(suite);
   testRouteRequestBuilders(suite);
   testLinkCreationBuilders(suite);
   testHandleMessageParsing(suite);

@@ -14,6 +14,53 @@ public:
 
   uint8_t gateway_mac[6]; // this is the private 4 gateway mac... we could specify this better
 
+  static bool considerGlobal6AddressAttribute(int type, uint8_t family, const void *data,
+                                              uint32_t flags, IPAddress& global6)
+  {
+    constexpr uint32_t unusableFlags = IFA_F_TENTATIVE | IFA_F_DADFAILED;
+    if (type != IFA_ADDRESS || family != AF_INET6 || data == nullptr ||
+        (flags & unusableFlags) != 0 || global6.isNull() == false)
+    {
+      return false;
+    }
+
+    const struct in6_addr *address = reinterpret_cast<const struct in6_addr *>(data);
+    const uint8_t *ipv6 = address->s6_addr;
+    if (IN6_IS_ADDR_UNSPECIFIED(address) || IN6_IS_ADDR_LOOPBACK(address) ||
+        IN6_IS_ADDR_MULTICAST(address) || IN6_IS_ADDR_LINKLOCAL(address) ||
+        IN6_IS_ADDR_SITELOCAL(address) || IN6_IS_ADDR_V4MAPPED(address) ||
+        IN6_IS_ADDR_V4COMPAT(address) ||
+        ((ipv6[0] & 0xfe) == 0xfc)) // unique-local fc00::/7
+    {
+      return false;
+    }
+
+    memcpy(global6.v6, ipv6, 16);
+    global6.is6 = true;
+    return true;
+  }
+
+  static bool considerPrivate6AddressAttribute(int type, uint8_t family, const void *data,
+                                               uint32_t flags, IPAddress& private6)
+  {
+    constexpr uint32_t unusableFlags = IFA_F_TENTATIVE | IFA_F_DADFAILED;
+    if (type != IFA_ADDRESS || family != AF_INET6 || data == nullptr ||
+        (flags & unusableFlags) != 0 || private6.isNull() == false)
+    {
+      return false;
+    }
+
+    const uint8_t *ipv6 = reinterpret_cast<const uint8_t *>(data);
+    if ((ipv6[0] & 0xfe) != 0xfc)
+    {
+      return false;
+    }
+
+    memcpy(private6.v6, ipv6, 16);
+    private6.is6 = true;
+    return true;
+  }
+
   void setDevice(StringType auto&& device_name)
   {
     name.assign(device_name);
@@ -76,26 +123,21 @@ public:
       if (nlmsg_type == RTM_NEWADDR && nlmsg_data)
       {
         struct ifaddrmsg *ifa = reinterpret_cast<struct ifaddrmsg *>(nlmsg_data);
+        void *address = nullptr;
+        uint32_t flags = ifa->ifa_flags;
 
         NetlinkSocket::parseAttributes((uint8_t *)ifa + sizeof(struct ifaddrmsg), nlmsg_len - sizeof(struct ifaddrmsg),
                                        [&](int type, void *data) -> void {
-                                         if (type != IFA_LOCAL || ifa->ifa_family != AF_INET6)
+                                         if (type == IFA_ADDRESS)
                                          {
-                                           return;
+                                           address = data;
                                          }
-
-                                         uint8_t *ipv6 = reinterpret_cast<uint8_t *>(data);
-
-                                         if ((ipv6[0] == 0xfe && (ipv6[1] & 0xc0) == 0x80) // link-local fe80::/10
-                                             || ((ipv6[0] & 0xfe) == 0xfc) // unique-local fc00::/7
-                                             || (memcmp(ipv6, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\1", 16) == 0))
+                                         else if (type == IFA_FLAGS)
                                          {
-                                           return;
+                                           flags = *reinterpret_cast<uint32_t *>(data);
                                          }
-
-                                         memcpy(global6.v6, ipv6, 16);
-                                         global6.is6 = true;
                                        });
+        (void)considerGlobal6AddressAttribute(IFA_ADDRESS, ifa->ifa_family, address, flags, global6);
       }
     });
 
@@ -123,24 +165,21 @@ public:
       if (nlmsg_type == RTM_NEWADDR && nlmsg_data)
       {
         struct ifaddrmsg *ifa = reinterpret_cast<struct ifaddrmsg *>(nlmsg_data);
+        void *address = nullptr;
+        uint32_t flags = ifa->ifa_flags;
 
         NetlinkSocket::parseAttributes((uint8_t *)ifa + sizeof(struct ifaddrmsg), nlmsg_len - sizeof(struct ifaddrmsg),
                                        [&](int type, void *data) -> void {
-                                         if (type != IFA_LOCAL || ifa->ifa_family != AF_INET6)
+                                         if (type == IFA_ADDRESS)
                                          {
-                                           return;
+                                           address = data;
                                          }
-
-                                         uint8_t *ipv6 = reinterpret_cast<uint8_t *>(data);
-
-                                         if ((ipv6[0] & 0xfe) != 0xfc)
+                                         else if (type == IFA_FLAGS)
                                          {
-                                           return;
+                                           flags = *reinterpret_cast<uint32_t *>(data);
                                          }
-
-                                         memcpy(private6.v6, ipv6, 16);
-                                         private6.is6 = true;
                                        });
+        (void)considerPrivate6AddressAttribute(IFA_ADDRESS, ifa->ifa_family, address, flags, private6);
       }
     });
 
