@@ -5,10 +5,12 @@
 #include <networking/includes.h>
 #include <types/types.containers.h>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
+#include <thread>
 
 extern "C" {
 #include <tidesdb/db.h>
@@ -523,70 +525,62 @@ public:
       return false;
     }
 
-    tidesdb_txn_t *txn = nullptr;
-    int rc = tidesdb_txn_begin(db, &txn);
-    if (rc != TDB_SUCCESS)
+    // Readers can lose a source to compaction or exhaust the reader descriptor
+    // budget temporarily. Restart the complete scan at a new snapshot so a
+    // partially read recovery cohort can never be mistaken for the full set.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    for (;;)
     {
-      String message;
-      message.snprintf<"tidesdb_txn_begin failed: {} ({itoa})"_ctv>(String(describeError(rc)), rc);
-      setFailure(failure, message);
-      return false;
-    }
-
-    tidesdb_iter_t *iter = nullptr;
-    rc = tidesdb_iter_new(txn, columnFamily, &iter);
-    if (rc != TDB_SUCCESS)
-    {
-      String message;
-      message.snprintf<"tidesdb_iter_new failed: {} ({itoa})"_ctv>(String(describeError(rc)), rc);
-      setFailure(failure, message);
-      (void)tidesdb_txn_rollback(txn);
-      tidesdb_txn_free(txn);
-      return false;
-    }
-
-    rc = tidesdb_iter_seek_to_first(iter);
-    if (rc != TDB_SUCCESS && rc != TDB_ERR_NOT_FOUND)
-    {
-      String message;
-      message.snprintf<"tidesdb_iter_seek_to_first failed: {} ({itoa})"_ctv>(String(describeError(rc)), rc);
-      setFailure(failure, message);
-      tidesdb_iter_free(iter);
-      (void)tidesdb_txn_rollback(txn);
-      tidesdb_txn_free(txn);
-      return false;
-    }
-
-    while (tidesdb_iter_valid(iter))
-    {
-      uint8_t *bytes = nullptr;
-      size_t byteCount = 0;
-
-      rc = tidesdb_iter_value(iter, &bytes, &byteCount);
-      if (rc != TDB_SUCCESS)
+      tidesdb_txn_t *txn = nullptr;
+      tidesdb_iter_t *iter = nullptr;
+      const char *operation = "tidesdb_txn_begin";
+      int rc = tidesdb_txn_begin(db, &txn);
+      if (rc == TDB_SUCCESS)
       {
-        String message;
-        message.snprintf<"tidesdb_iter_value failed: {} ({itoa})"_ctv>(String(describeError(rc)), rc);
-        setFailure(failure, message);
-        tidesdb_iter_free(iter);
+        operation = "tidesdb_iter_new";
+        rc = tidesdb_iter_new(txn, columnFamily, &iter);
+      }
+      if (rc == TDB_SUCCESS)
+      {
+        operation = "tidesdb_iter_seek_to_first";
+        rc = tidesdb_iter_seek_to_first(iter);
+        if (rc == TDB_ERR_NOT_FOUND) rc = TDB_SUCCESS;
+      }
+      while (rc == TDB_SUCCESS && tidesdb_iter_valid(iter))
+      {
+        uint8_t *bytes = nullptr;
+        size_t byteCount = 0;
+        operation = "tidesdb_iter_value";
+        rc = tidesdb_iter_value(iter, &bytes, &byteCount);
+        if (rc != TDB_SUCCESS) break;
+        String value;
+        value.append(bytes, byteCount);
+        values.push_back(std::move(value));
+        operation = "tidesdb_iter_next";
+        rc = tidesdb_iter_next(iter);
+        if (rc == TDB_ERR_NOT_FOUND)
+        {
+          rc = TDB_SUCCESS;
+          break;
+        }
+      }
+
+      if (iter) tidesdb_iter_free(iter);
+      if (txn)
+      {
         (void)tidesdb_txn_rollback(txn);
         tidesdb_txn_free(txn);
+      }
+      if (rc == TDB_SUCCESS) return true;
+      values.clear();
+      if (rc != TDB_ERR_LOCKED || std::chrono::steady_clock::now() >= deadline)
+      {
+        String message;
+        message.snprintf<"{} failed: {} ({itoa})"_ctv>(String(operation), String(describeError(rc)), rc);
+        setFailure(failure, message);
         return false;
       }
-
-      String value;
-      value.append(bytes, byteCount);
-      values.push_back(value);
-
-      if (tidesdb_iter_next(iter) != TDB_SUCCESS)
-      {
-        break;
-      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-
-    tidesdb_iter_free(iter);
-    (void)tidesdb_txn_rollback(txn);
-    tidesdb_txn_free(txn);
-    return true;
   }
 };

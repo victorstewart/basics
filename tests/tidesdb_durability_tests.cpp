@@ -18,6 +18,28 @@
 #include "databases/embedded/tidesdb.h"
 #include "services/filesystem.h"
 
+#if defined(__linux__)
+namespace {
+int nextOpenError = TDB_SUCCESS;
+int nextAdvanceError = TDB_SUCCESS;
+}
+
+extern "C" int __real_tidesdb_iter_new(tidesdb_txn_t *, tidesdb_column_family_t *, tidesdb_iter_t **);
+extern "C" int __real_tidesdb_iter_next(tidesdb_iter_t *);
+
+extern "C" int __wrap_tidesdb_iter_new(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, tidesdb_iter_t **iter)
+{
+  const int error = std::exchange(nextOpenError, TDB_SUCCESS);
+  return error == TDB_SUCCESS ? __real_tidesdb_iter_new(txn, cf, iter) : error;
+}
+
+extern "C" int __wrap_tidesdb_iter_next(tidesdb_iter_t *iter)
+{
+  const int error = std::exchange(nextAdvanceError, TDB_SUCCESS);
+  return error == TDB_SUCCESS ? __real_tidesdb_iter_next(iter) : error;
+}
+#endif
+
 namespace {
 
 class TempDirectory {
@@ -177,6 +199,30 @@ int main()
   }
 
   String failure;
+#if defined(__linux__)
+  // The error injection relies on the Linux-only --wrap link options.
+  {
+    TempDirectory scanDirectory;
+    EXPECT_TRUE(suite, scanDirectory.valid());
+    if (!scanDirectory.valid()) return suite.finish("tidesdb durability tests");
+    TidesDB db(String(scanDirectory.path()), TidesDB::Durability::full);
+    EXPECT_TRUE(suite, db.write("cohorts"_ctv, "a"_ctv, "first"_ctv, &failure));
+    EXPECT_TRUE(suite, db.write("cohorts"_ctv, "b"_ctv, "second"_ctv, &failure));
+    Vector<String> values;
+    nextOpenError = TDB_ERR_LOCKED;
+    nextAdvanceError = TDB_ERR_LOCKED;
+    EXPECT_TRUE(suite, db.listValues("cohorts"_ctv, values, &failure));
+    EXPECT_TRUE(suite, values.size() == 2);
+    if (values.size() == 2)
+    {
+      EXPECT_TRUE(suite, values[0] == "first"_ctv && values[1] == "second"_ctv);
+    }
+    nextAdvanceError = TDB_ERR_IO;
+    EXPECT_FALSE(suite, db.listValues("cohorts"_ctv, values, &failure));
+    EXPECT_TRUE(suite, values.empty());
+    EXPECT_TRUE(suite, failure == "tidesdb_iter_next failed: i/o error (-4)"_ctv);
+  }
+#endif
   {
     TidesDB db(String(tempDirectory.path()), TidesDB::Durability::inherit);
     EXPECT_TRUE(suite, db.write("existing"_ctv, "key"_ctv, "seed"_ctv, &failure));
