@@ -1931,6 +1931,79 @@ static void testCloseWaitsForPriorGenerationTimedRecvBeforeAddressReuse(TestSuit
   EXPECT_TRUE(suite, interfacer.replacementHasDefaultGeneration);
 }
 
+static void testLinkedRecvTimeoutSurvivesFullSubmissionQueue(TestSuite& suite)
+{
+  // The recv SQE takes the last free SQ slot. Its LINK_TIMEOUT must still be
+  // submitted with it, so the recv completes with -ETIME at its deadline.
+  pid_t child = fork();
+  if (child == 0)
+  {
+    int descriptors[2] = {-1, -1};
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, descriptors) != 0)
+    {
+      _exit(2);
+    }
+
+    struct TimedRecvInterface final : RingInterface
+    {
+      UnixStream stream;
+      TimeoutPacket guard;
+      int firstRecvResult = 1;
+      bool guardFired = false;
+
+      TimedRecvInterface()
+      {
+        guard.setTimeoutMs(2000);
+      }
+
+      void recvHandler(void *socket, int result) override
+      {
+        if (socket == &stream && firstRecvResult == 1)
+        {
+          firstRecvResult = result;
+          Ring::exit = true;
+        }
+      }
+
+      void timeoutHandler(TimeoutPacket *packet, int result) override
+      {
+        if (packet == &guard && result == -ETIME)
+        {
+          guardFired = true;
+          Ring::exit = true;
+        }
+      }
+    } interfacer;
+
+    interfacer.stream.setUnixPairHalf(descriptors[0]);
+    if (!interfacer.stream.rBuffer.reserve(64))
+    {
+      _exit(4);
+    }
+    Ring::interfacer = &interfacer;
+    Ring::lifecycler = nullptr;
+    Ring::exit = false;
+    Ring::shuttingDown = false;
+    Ring::createRing(2, 32, 8, 4, -1, -1, 8, false, RingProcessIntegration::isolatedWorker);
+    Ring::queueTimeout(&interfacer.guard);
+    Ring::queueRecv(&interfacer.stream, 50);
+    Ring::start();
+    Ring::shutdownForExec();
+    ::close(descriptors[1]);
+    _exit(!interfacer.guardFired && interfacer.firstRecvResult == -ETIME ? 0 : 3);
+  }
+
+  EXPECT_TRUE(suite, child >= 0);
+  if (child < 0)
+  {
+    return;
+  }
+  int status = 0;
+  EXPECT_EQ(suite, waitpid(child, &status, 0), child);
+  EXPECT_TRUE(suite, WIFEXITED(status));
+  EXPECT_EQ(suite, WEXITSTATUS(status), 0);
+}
+
 static void testQueueCancelAllSupportsRawAndFixedSocketFDs(TestSuite& suite)
 {
   auto runCase = [&](bool fixedFile) {
@@ -2454,6 +2527,11 @@ int main()
     testQueueCancelAllSupportsRawAndFixedSocketFDs(suite);
     return suite.finish("ring integration tests");
   }
+  if (std::getenv("BASICS_TEST_LINKED_TIMEOUT_FULL_SQ") != nullptr)
+  {
+    testLinkedRecvTimeoutSurvivesFullSubmissionQueue(suite);
+    return suite.finish("ring integration tests");
+  }
 
   testIsolatedWorkerRingPreservesProcessIntegration(suite);
   testEarlyManagedSignalMaskReachesWorkersAndRing(suite);
@@ -2466,6 +2544,7 @@ int main()
   testShutdownAfterSendReachesTcpPeerEof(suite);
   testCloseRetiresPendingShutdownWithoutStaleCallback(suite);
   testQueueCancelAllSupportsRawAndFixedSocketFDs(suite);
+  testLinkedRecvTimeoutSurvivesFullSubmissionQueue(suite);
   testRawFDPollReadinessCancellationAndRace(suite);
   testRingletSendRecvAndTimeout(suite);
   testCanceledWaitidReachesOwner(suite);

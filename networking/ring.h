@@ -965,11 +965,29 @@ private:
     }
   }
 
+  // An IOSQE_IO_LINK head and its LINK_TIMEOUT must reach the kernel in the
+  // same submission. Fetching the timeout SQE separately can submit the head
+  // alone when it took the last SQ slot; the kernel then runs it without a
+  // deadline and fails the orphaned LINK_TIMEOUT with -EINVAL.
+  static void getOperationSQEs(bool linkTimeout,
+                               struct io_uring_sqe *&operation,
+                               struct io_uring_sqe *&timeout)
+  {
+    timeout = nullptr;
+    if (linkTimeout)
+    {
+      getLinkedSQEPairSafe(operation, timeout);
+    }
+    else
+    {
+      operation = getSQESafe();
+    }
+  }
+
   template <typename T> requires (std::is_base_of_v<SocketBase, T>)
-  static void appendTimeoutMs(T *socket, uint64_t timeoutMs, Operation linkedOp)
+  static void appendTimeoutMs(T *socket, uint64_t timeoutMs, Operation linkedOp, struct io_uring_sqe *sqe)
   {
     socket->timeout.setTimeoutMs(timeoutMs);
-    struct io_uring_sqe *sqe = getSQESafe();
     io_uring_prep_link_timeout(sqe, (struct __kernel_timespec *)&(socket->timeout), 0);
     sqe->user_data = issueLinkTimeoutTracking(socketIdentity(socket), socket->ioGeneration, linkedOp);
 
@@ -1235,7 +1253,9 @@ public:
       stream->pendingRecv = true;
       uint64_t userData = issueSocketOperationTracking(Operation::recv, socket, stream->ioGeneration);
       assignSocketOperationUserData(stream, Operation::recv, userData);
-      struct io_uring_sqe *sqe = getSQESafe();
+      struct io_uring_sqe *sqe = nullptr;
+    struct io_uring_sqe *timeoutSQE = nullptr;
+    getOperationSQEs(timeoutMs > 0, sqe, timeoutSQE);
       io_uring_prep_recv(sqe, submitFD, stream->rBuffer.pTail(), stream->rBuffer.remainingCapacity(), 0);
       if (timeoutMs > 0)
       {
@@ -1256,7 +1276,7 @@ public:
 
       if (timeoutMs > 0)
       {
-        appendTimeoutMs(stream, timeoutMs, Operation::recv);
+        appendTimeoutMs(stream, timeoutMs, Operation::recv, timeoutSQE);
       }
     }
   }
@@ -1280,7 +1300,9 @@ public:
     noteSocketGeneration(socket);
     uint64_t userData = issueSocketOperationTracking(Operation::connect, socketKey, socket->ioGeneration);
     assignSocketOperationUserData(socket, Operation::connect, userData);
-    struct io_uring_sqe *sqe = getSQESafe();
+    struct io_uring_sqe *sqe = nullptr;
+    struct io_uring_sqe *timeoutSQE = nullptr;
+    getOperationSQEs(timeoutMs > 0, sqe, timeoutSQE);
     io_uring_prep_connect(sqe, submitFD, socket->template daddr<struct sockaddr>(), socket->daddrLen);
 
     if (timeoutMs > 0)
@@ -1293,7 +1315,7 @@ public:
       {
         io_uring_sqe_set_flags(sqe, IOSQE_IO_LINK);
       }
-      appendTimeoutMs(socket, timeoutMs, Operation::connect);
+      appendTimeoutMs(socket, timeoutMs, Operation::connect, timeoutSQE);
     }
     else if (useFixedFile)
     {
@@ -1745,13 +1767,15 @@ public:
     requireFixedFileSocket(socket, "queuePoll");
     void *socketKey = socketIdentity(socket);
     noteSocketGeneration(socket);
-    struct io_uring_sqe *sqe = getSQESafe();
+    struct io_uring_sqe *sqe = nullptr;
+    struct io_uring_sqe *timeoutSQE = nullptr;
+    getOperationSQEs(timeoutMs > 0, sqe, timeoutSQE);
     io_uring_prep_poll_add(sqe, socket->fslot, poll_mask);
 
     if (timeoutMs > 0)
     {
       io_uring_sqe_set_flags(sqe, IOSQE_FIXED_FILE | IOSQE_IO_LINK);
-      appendTimeoutMs(socket, timeoutMs, Operation::poll);
+      appendTimeoutMs(socket, timeoutMs, Operation::poll, timeoutSQE);
     }
     else
     {
@@ -1792,13 +1816,15 @@ public:
 
     void *socketKey = socketIdentity(socket);
     noteSocketGeneration(socket);
-    struct io_uring_sqe *sqe = getSQESafe();
+    struct io_uring_sqe *sqe = nullptr;
+    struct io_uring_sqe *timeoutSQE = nullptr;
+    getOperationSQEs(timeoutMs > 0, sqe, timeoutSQE);
     io_uring_prep_poll_add(sqe, submitFD, poll_mask);
 
     if (timeoutMs > 0)
     {
       io_uring_sqe_set_flags(sqe, (useFixedFile ? IOSQE_FIXED_FILE : 0) | IOSQE_IO_LINK);
-      appendTimeoutMs(socket, timeoutMs, Operation::poll);
+      appendTimeoutMs(socket, timeoutMs, Operation::poll, timeoutSQE);
     }
     else if (useFixedFile)
     {
