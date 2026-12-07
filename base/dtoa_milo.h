@@ -11,6 +11,7 @@
 #pragma once
 #include <assert.h>
 #include <math.h>
+#include <string.h>
 
 #if defined(_MSC_VER)
 #include "msinttypes/stdint.h"
@@ -498,6 +499,12 @@ inline void Prettify(char *buffer, int length, int k)
   }
 }
 
+// Longest output: '-' + "0.00000" + 17 digits, or '-' + 21 digits + ".0",
+// plus the terminating NUL.
+inline constexpr int dtoa_milo_buffer_size = 26;
+
+// Writes a NUL-terminated rendering of value and sets length to the number of
+// characters before the NUL, including any sign, decimal point and exponent.
 inline void dtoa_milo(double value, char *buffer, int& length)
 {
   // Not handling NaN and inf
@@ -515,6 +522,7 @@ inline void dtoa_milo(double value, char *buffer, int& length)
   }
   else
   {
+    char *start = buffer;
     if (value < 0)
     {
       *buffer++ = '-';
@@ -523,5 +531,8 @@ inline void dtoa_milo(double value, char *buffer, int& length)
     int K;
     Grisu2(value, buffer, &length, &K);
     Prettify(buffer, length, K);
+    // Grisu2 reports only its digit count; Prettify adds the decimal point,
+    // zeros and exponent, and the sign precedes buffer.
+    length = int(strlen(start));
   }
 }

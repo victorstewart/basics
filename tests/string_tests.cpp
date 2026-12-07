@@ -1,6 +1,8 @@
 // Copyright 2026 Victor Stewart
 // SPDX-License-Identifier: Apache-2.0
+#include <cstdlib>
 #include <limits>
+#include <string_view>
 #include <utility>
 
 #include "tests/test_support.h"
@@ -135,6 +137,30 @@ static void testCopyAssignmentReusesHeapStorage(TestSuite& suite)
   EXPECT_EQ(suite, destination.data(), originalStorage);
   EXPECT_EQ(suite, destination.tentativeCapacity(), originalCapacity);
   EXPECT_STRING_EQ(suite, destination, "after"_ctv);
+}
+
+static void testDtoaKeepsSignPointAndExponent(TestSuite& suite)
+{
+  EXPECT_STRING_EQ(suite, String(2.5), "2.5"_ctv);
+  EXPECT_STRING_EQ(suite, String(100.0), "100.0"_ctv);
+  EXPECT_STRING_EQ(suite, String(-42.5), "-42.5"_ctv);
+  EXPECT_STRING_EQ(suite, String(0.0), "0.0"_ctv);
+  EXPECT_STRING_EQ(suite, String(1e30), "1e30"_ctv);
+  EXPECT_STRING_EQ(suite, String(-1.25e-30, 1), "-1.2e-30"_ctv);
+  EXPECT_STRING_EQ(suite, String(0.000125, 4), "0.0001"_ctv);
+
+  // The longest renderings need 25 characters plus the terminator.
+  const double longest = -1.2345678901234568e-06;
+  String longestText(longest, 30);
+  EXPECT_EQ(suite, longestText.size(), uint64_t(25));
+  EXPECT_TRUE(suite, std::string_view(longestText.c_str(), longestText.size()).starts_with("-0.0000012345678901234"));
+  EXPECT_TRUE(suite, std::strtod(longestText.c_str(), nullptr) == longest);
+
+  String formatted;
+  formatted.snprintf<"{dtoa:2}|{dtoa:1}|{dtoa:30}"_ctv>(2.5, -1.25e-30, longest);
+  String expected;
+  expected.snprintf<"2.5|-1.2e-30|{}"_ctv>(longestText);
+  EXPECT_STRING_EQ(suite, formatted, expected);
 }
 
 static void testFormatterNumericTokens(TestSuite& suite)
@@ -367,6 +393,7 @@ int main()
   testNeedUsesGeometricGrowth(suite);
   testCopyAssignmentReusesHeapStorage(suite);
   testFormatterNumericTokens(suite);
+  testDtoaKeepsSignPointAndExponent(suite);
   testIntegerDecimalBoundaries(suite);
   testAppendTabsAndPlus(suite);
   testVectorEqualityIsElementWise(suite);

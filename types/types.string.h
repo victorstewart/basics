@@ -919,35 +919,56 @@ public:
     return (length == lhs.length) && ((string == lhs.string) || (length == 0) || (memcmp(string, lhs.string, length) == 0));
   }
 
+  // Keeps at most nDecimalDigits digits after the decimal point of a dtoa_milo
+  // rendering, preserving any exponent suffix. Returns the new length.
+  static uint32_t cullDtoaDecimals(uint8_t *text, uint32_t textLength, uint8_t nDecimalDigits)
+  {
+    uint32_t decimalIndex = textLength;
+    uint32_t exponentIndex = textLength;
+    for (uint32_t index = 0; index < textLength; ++index)
+    {
+      if (text[index] == '.' && decimalIndex == textLength)
+      {
+        decimalIndex = index;
+      }
+      else if (text[index] == 'e')
+      {
+        exponentIndex = index;
+        break;
+      }
+    }
+
+    if (decimalIndex >= exponentIndex)
+    {
+      return textLength;
+    }
+
+    const uint32_t keepMantissa = decimalIndex + 1 + uint32_t(nDecimalDigits);
+    if (keepMantissa >= exponentIndex)
+    {
+      return textLength;
+    }
+
+    const uint32_t exponentLength = textLength - exponentIndex;
+    memmove(text + keepMantissa, text + exponentIndex, exponentLength);
+    return keepMantissa + exponentLength;
+  }
+
   template <typename T> requires (std::is_floating_point_v<std::remove_reference_t<T>>)
   void assignDtoa(T number, uint8_t nDecimalDigits = 2)
   {
 
     clear();
-    if (reserve(24) == false) // supposedly 17 is the most but whatever
+    if (reserve(dtoa_milo_buffer_size) == false)
     {
       return;
     }
 
     int len = 0;
     dtoa_milo(number, (char *)string, len);
-    resize(len);
-
-    // this culling method isn't perfect because the number isn't totally accurate
-    // because of how the dtoa_milo method rounds but whatever. we could also choose
-    // an accurate dtoa over a fast one?
-    int32_t index = findChar('.');
-
-    if (index > -1)
-    {
-      int32_t cullNDigits = (length - index) - nDecimalDigits - 1;
-
-      if (cullNDigits > 0)
-      {
-        length -= cullNDigits;
-      }
-    }
+    resize(cullDtoaDecimals(string, uint32_t(len), nDecimalDigits));
   }
+
 
   template <typename T> requires (std::is_integral_v<std::remove_reference_t<T>>)
   void assignItoa(T number)
@@ -2004,38 +2025,14 @@ public:
     template <typename FloatingPoint>
     struct DtoaSegment : FormatterSegmentTag {
 
-      uint8_t buffer[24] = {};
+      uint8_t buffer[dtoa_milo_buffer_size] = {};
       uint32_t length = 0;
 
       explicit DtoaSegment(FloatingPoint number, uint8_t nDecimalDigits)
       {
         int len = 0;
         dtoa_milo(number, (char *)buffer, len);
-        length = uint32_t(len);
-
-        if (length == 0)
-        {
-          return;
-        }
-
-        uint32_t decimalIndex = length;
-        for (uint32_t index = 0; index < length; ++index)
-        {
-          if (buffer[index] == '.')
-          {
-            decimalIndex = index;
-            break;
-          }
-        }
-
-        if (decimalIndex < length)
-        {
-          uint32_t keepLength = decimalIndex + 1 + nDecimalDigits;
-          if (keepLength < length)
-          {
-            length = keepLength;
-          }
-        }
+        length = String::cullDtoaDecimals(buffer, uint32_t(len), nDecimalDigits);
       }
 
       const uint8_t *data() const
