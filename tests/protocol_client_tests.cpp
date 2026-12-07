@@ -17,7 +17,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <shadow.h>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -1111,6 +1113,15 @@ public:
 class ScopedSSHD {
 private:
 
+  // With UsePAM no, sshd refuses a locked root account even for public-key
+  // logins; build VMs lock root. PAM's account phase only checks expiry.
+  static bool rootAccountLocked(void)
+  {
+    struct spwd *entry = getspnam("root");
+    return entry != nullptr && entry->sp_pwdp != nullptr && entry->sp_pwdp[0] == '!' &&
+           std::filesystem::exists("/etc/pam.d/sshd");
+  }
+
   TempDirectory temp_;
   uint16_t port_ = 0;
   pid_t pid_ = -1;
@@ -1251,7 +1262,7 @@ public:
         "PasswordAuthentication no\n"
         "KbdInteractiveAuthentication no\n"
         "ChallengeResponseAuthentication no\n"
-        "UsePAM no\n"
+        "UsePAM " + std::string(rootAccountLocked() ? "yes" : "no") + "\n"
         "StrictModes no\n"
         "AuthorizedKeysFile " + authorizedKeysPath_ + "\n"
         "Subsystem sftp internal-sftp\n"
