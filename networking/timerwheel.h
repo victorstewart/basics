@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <memory>
 
+#include "macros/time.h"
+
 typedef uint64_t Tick;
 
 class TimerWheelSlot;
@@ -333,7 +335,7 @@ private:
   TimerWheelSlot slots_[NUM_LEVELS][NUM_SLOTS];
 };
 
-void TimerEventInterface::relink(TimerWheelSlot *new_slot)
+inline void TimerEventInterface::relink(TimerWheelSlot *new_slot)
 {
   if (new_slot == slot_)
   {
