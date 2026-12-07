@@ -2362,6 +2362,68 @@ public:
     });
   }
 
+  // Takes ownership of `candidate` only after the kernel proves that the
+  // expected predecessor was atomically exchanged for it.  The caller retains
+  // ownership on every false return.  This is deliberately an FD-level API:
+  // map compatibility and retained-map selection belong to the signed caller.
+  bool replaceXDP(BPFProgram *candidate, int expectedPredecessorFD, uint32_t flags)
+  {
+    if (candidate == nullptr || candidate->prog_fd < 0 || expectedPredecessorFD < 0)
+    {
+      return false;
+    }
+    auto programID = [] (int fd) -> __u32 {
+      bpf_prog_info info = {};
+      __u32 length = sizeof(info);
+      return fd >= 0 && bpf_prog_get_info_by_fd(fd, &info, &length) == 0 ? info.id : 0;
+    };
+    const __u32 expectedID = programID(expectedPredecessorFD);
+    const __u32 targetID = programID(candidate->prog_fd);
+    const uint32_t mode = flags & XDP_FLAGS_MODES;
+    auto cached = bpf_progs.find(BPF_XDP);
+    __u32 observedID = 0;
+    if (cached == bpf_progs.end() || cached->second == nullptr || candidate == cached->second ||
+        cached->second->prog_fd != expectedPredecessorFD ||
+        xdp_flags != mode || expectedID == 0 || targetID == 0 ||
+        bpf_xdp_query_id(ifidx, mode, &observedID) != 0 || observedID != expectedID)
+    {
+      return false;
+    }
+    bpf_xdp_attach_opts replace = {};
+    replace.sz = sizeof(replace);
+    replace.old_prog_fd = expectedPredecessorFD;
+    if (bpf_xdp_attach(ifidx, candidate->prog_fd, mode, &replace) != 0)
+    {
+      return false;
+    }
+    if (bpf_xdp_query_id(ifidx, mode, &observedID) != 0 || observedID != targetID)
+    {
+      bpf_xdp_attach_opts rollback = {};
+      rollback.sz = sizeof(rollback);
+      rollback.old_prog_fd = candidate->prog_fd;
+      (void)bpf_xdp_attach(ifidx, expectedPredecessorFD, mode, &rollback);
+      __u32 restoredID = 0;
+      if (bpf_xdp_query_id(ifidx, mode, &restoredID) != 0 || restoredID != expectedID)
+      {
+        basics_log("NetDevice::replaceXDP rollback readback failed ifidx=%u expected=%u observed=%u errno=%d\n",
+          ifidx, expectedID, restoredID, errno);
+      }
+      return false;
+    }
+    if (auto it = bpf_progs.find(BPF_XDP); it != bpf_progs.end())
+    {
+      BPFProgram *old = it->second;
+      it->second = candidate;
+      if (old != candidate) delete old;
+    }
+    else
+    {
+      bpf_progs[BPF_XDP] = candidate;
+    }
+    xdp_flags = mode;
+    return true;
+  }
+
   void detachXDP(void)
   {
     if (auto it = bpf_progs.find(BPF_XDP); it != bpf_progs.end())

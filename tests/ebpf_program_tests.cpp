@@ -1342,6 +1342,36 @@ static void testPreattachedMapLoggingIsReleaseGated(EBPFTestContext& context, co
   PreattachedTraceIntercept::redirectedPath.clear();
 }
 
+static void testXDPReplaceCAS(EBPFTestContext& context, const CompiledProgramFixture& fixture)
+{
+  if (haveRuntimeLoadSupport() == false) { context.skip("XDP replacement requires root or CAP_BPF"); return; }
+  NetDevice loopback = {}; initializeNetDevice(loopback); loopback.name = "lo"_ctv; loopback.getInfo();
+  __u32 empty = 0;
+  if (loopback.ifidx == 0 || bpf_xdp_query_id(loopback.ifidx, XDP_FLAGS_SKB_MODE, &empty) != 0 || empty != 0)
+  { context.skip("loopback is unavailable for isolated XDP replacement"); return; }
+  BPFProgram *old = loopback.attachXDP(fixture.objectPath, String(kProgramName), XDP_FLAGS_UPDATE_IF_NOEXIST | XDP_FLAGS_SKB_MODE);
+  if (old == nullptr) { context.skip("could not attach XDP predecessor"); return; }
+  const int oldFD = old->prog_fd;
+  bpf_prog_info oldInfo = {}; __u32 oldLength = sizeof(oldInfo);
+  if (bpf_prog_get_info_by_fd(oldFD, &oldInfo, &oldLength) != 0) { loopback.detachXDP(); context.skip("could not inspect XDP predecessor"); return; }
+  BPFProgram *candidate = new BPFProgram();
+  if (!candidate->load(fixture.objectPath, String(kProgramName))) { delete candidate; loopback.detachXDP(); context.skip("could not load XDP replacement"); return; }
+  bpf_prog_info newInfo = {}; __u32 newLength = sizeof(newInfo);
+  const bool replaced = bpf_prog_get_info_by_fd(candidate->prog_fd, &newInfo, &newLength) == 0 &&
+                        loopback.replaceXDP(candidate, oldFD, XDP_FLAGS_SKB_MODE);
+  if (!replaced) delete candidate;
+  __u32 observed = 0;
+  EXPECT_TRUE(context.suite(), replaced && bpf_xdp_query_id(loopback.ifidx, XDP_FLAGS_SKB_MODE, &observed) == 0 && observed == newInfo.id);
+  BPFProgram *foreign = new BPFProgram();
+  const bool loadedForeign = foreign->load(fixture.objectPath, String(kProgramName));
+  EXPECT_TRUE(context.suite(), replaced && loadedForeign && !loopback.replaceXDP(foreign, oldFD, XDP_FLAGS_SKB_MODE) &&
+              bpf_xdp_query_id(loopback.ifidx, XDP_FLAGS_SKB_MODE, &observed) == 0 && observed == newInfo.id);
+  EXPECT_TRUE(context.suite(), replaced && !loopback.replaceXDP(foreign, candidate->prog_fd, XDP_FLAGS_DRV_MODE) &&
+              bpf_xdp_query_id(loopback.ifidx, XDP_FLAGS_SKB_MODE, &observed) == 0 && observed == newInfo.id);
+  delete foreign;
+  loopback.detachXDP();
+}
+
 } // namespace
 
 int main()
@@ -1385,6 +1415,11 @@ int main()
     testPreattachedMapReopenDisambiguatesCollidingNames(context, attachedCollidingMapFixture, reopenedCollidingMapFixture);
     return context.finish();
   }
+  if (only != nullptr && strcmp(only, "xdp-replace-cas") == 0)
+  {
+    testXDPReplaceCAS(context, fixture);
+    return context.finish();
+  }
 
   testLoadAndCleanup(context, fixture);
   testLoopbackXDPAttach(context, fixture);
@@ -1409,5 +1444,6 @@ int main()
 
   testPreattachedMapReopenDisambiguatesCollidingNames(context, attachedCollidingMapFixture, reopenedCollidingMapFixture);
   testPreattachedMapLoggingIsReleaseGated(context, fixture);
+  testXDPReplaceCAS(context, fixture);
   return context.finish();
 }
