@@ -380,6 +380,36 @@ static void testReadOnlyProvenanceAndMutableViews(TestSuite& suite)
   EXPECT_FALSE(suite, invariantMutableView.reserve(sizeof(mutableStorage) + 1));
 }
 
+static void testSelfAppendSurvivesGrowth(TestSuite& suite)
+{
+  // Appending a String's own bytes must read them before growth frees the
+  // old storage.
+  String doubled;
+  doubled.assign("0123456789abcdef"_ctv);
+  for (int round = 0; round < 6; ++round)
+  {
+    doubled.append(doubled);
+  }
+  EXPECT_EQ(suite, doubled.size(), uint64_t(16) << 6);
+  bool intact = true;
+  for (uint64_t index = 0; index < doubled.size(); ++index)
+  {
+    intact = intact && doubled.data()[index] == "0123456789abcdef"[index % 16];
+  }
+  EXPECT_TRUE(suite, intact);
+
+  String tail;
+  tail.assign("header-payload"_ctv);
+  tail.append(tail.data() + 7, 7);
+  EXPECT_STRING_EQ(suite, tail, "header-payloadpayload"_ctv);
+
+  String aligned;
+  aligned.assign("0123456789abc"_ctv);
+  aligned.alignedAppend<Alignment::eight>(aligned.data(), aligned.size());
+  EXPECT_EQ(suite, aligned.size(), uint64_t(16 + 13));
+  EXPECT_TRUE(suite, memcmp(aligned.data() + 16, "0123456789abc", 13) == 0);
+}
+
 int main()
 {
   TestSuite suite;
@@ -394,6 +424,7 @@ int main()
   testCopyAssignmentReusesHeapStorage(suite);
   testFormatterNumericTokens(suite);
   testDtoaKeepsSignPointAndExponent(suite);
+  testSelfAppendSurvivesGrowth(suite);
   testIntegerDecimalBoundaries(suite);
   testAppendTabsAndPlus(suite);
   testVectorEqualityIsElementWise(suite);

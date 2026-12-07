@@ -1376,6 +1376,22 @@ public:
     return (length == 0);
   }
 
+  static constexpr uint64_t notInStorage = std::numeric_limits<uint64_t>::max();
+
+  // Offset of source within this String's current storage, or notInStorage.
+  // Appends use it to re-derive a self-referencing source after growth.
+  uint64_t storageOffsetOf(const void *source) const
+  {
+    std::uintptr_t address = reinterpret_cast<std::uintptr_t>(source);
+    std::uintptr_t begin = reinterpret_cast<std::uintptr_t>(string);
+    if (string == nullptr || address < begin || address - begin >= capacity)
+    {
+      return notInStorage;
+    }
+
+    return uint64_t(address - begin);
+  }
+
   template <typename Type> requires (sizeof(Type) == 1 || std::is_same_v<Type, void>)
   void append(const Type *buffer, uint64_t bufferSize)
   {
@@ -1384,9 +1400,16 @@ public:
       return;
     }
 
+    // buffer may point into this String; growing can move or free it.
+    uint64_t aliasedOffset = storageOffsetOf(buffer);
     if (need(bufferSize) == false)
     {
       return;
+    }
+
+    if (aliasedOffset != notInStorage)
+    {
+      buffer = reinterpret_cast<const Type *>(string + aliasedOffset);
     }
 
     memcpy(string + length, buffer, bufferSize);
@@ -1439,10 +1462,17 @@ public:
   template <Alignment alignment>
   void alignedAppend(const uint8_t *buffer, uint64_t bufferSize)
   {
+    // buffer may point into this String; growing can move or free it.
+    uint64_t aliasedOffset = storageOffsetOf(buffer);
     int8_t diffSigned = alignedNeed<alignment>(bufferSize);
     if (unlikely(diffSigned < 0))
     {
       return;
+    }
+
+    if (aliasedOffset != notInStorage)
+    {
+      buffer = string + aliasedOffset;
     }
 
     uint8_t diff = static_cast<uint8_t>(diffSigned);
