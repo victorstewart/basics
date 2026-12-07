@@ -264,11 +264,37 @@ static void testBytellHashSubvectorRoundTripAndFailures(TestSuite& suite)
 
 } // namespace
 
+static void testFixedBufferSerializeStaysInBounds(TestSuite& suite)
+{
+  String source;
+  source.assign("a string longer than the fixed destination range");
+
+  // The destination range is the first 16 bytes; the rest is a canary.
+  uint8_t storage[128];
+  std::memset(storage, 0xA5, sizeof(storage));
+  uint32_t written = BitseryEngine::serialize(storage, storage + 16, source);
+  EXPECT_EQ(suite, written, uint32_t(0));
+  bool canaryIntact = true;
+  for (uint8_t byte : storage)
+  {
+    canaryIntact = canaryIntact && byte == 0xA5;
+  }
+  EXPECT_TRUE(suite, canaryIntact);
+
+  written = BitseryEngine::serialize(storage, storage + sizeof(storage), source);
+  EXPECT_TRUE(suite, written > 16);
+  EXPECT_TRUE(suite, written <= sizeof(storage));
+  String decoded;
+  EXPECT_TRUE(suite, BitseryEngine::deserialize(storage, storage + written, decoded));
+  EXPECT_STRING_EQ(suite, decoded, source);
+}
+
 int main()
 {
   TestSuite suite;
 
   testFixedBinarySequenceRoundTrip(suite);
+  testFixedBufferSerializeStaysInBounds(suite);
   testStringRoundTripAndFailures(suite);
   testExternalByteViewDeserialize(suite);
   testPointerPairRoundTrip(suite);

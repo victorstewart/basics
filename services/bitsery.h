@@ -305,7 +305,15 @@ struct BufferAdapterTraits<String> {
       prospectiveNewSize = atLeastN;
     }
 
-    string.reserve(prospectiveNewSize, cursor);
+    // bitsery writes at the cursor right after this returns and has no error
+    // channel, so a buffer that cannot grow (a view, or allocation failure)
+    // must stop here rather than let the write run past its capacity.
+    if (string.reserve(prospectiveNewSize, cursor) == false ||
+        string.tentativeCapacity() < atLeastN)
+    {
+      std::abort();
+    }
+
     string.resize(prospectiveNewSize);
   }
 
@@ -367,8 +375,6 @@ private:
   using Deserializer = bitsery::Deserializer<Reader, Context>;
   using SafeDeserializer = bitsery::Deserializer<SafeReader, Context>;
 
-  static inline String reusableBufferView {MemoryType::view};
-
 public:
 
   // InheritanceContext
@@ -429,12 +435,25 @@ public:
     return (writtenBytes >= offset) ? uint32_t(writtenBytes - offset) : uint32_t(0);
   }
 
+  // Writes the encoding into [buffer, terminal) only when all of it fits.
+  // Returns 0 and leaves the range untouched when it does not.
   template <typename T>
   static uint32_t serialize(uint8_t *buffer, uint8_t *terminal, T&& object)
   {
-    reusableBufferView.setInvariant(buffer, terminal - buffer);
-    String& view = reusableBufferView;
-    return serialize(view, std::forward<T>(object));
+    if (buffer == nullptr || terminal < buffer)
+    {
+      return 0;
+    }
+
+    String encoded;
+    uint32_t encodedSize = serialize(encoded, std::forward<T>(object));
+    if (encodedSize == 0 || uint64_t(encodedSize) > uint64_t(terminal - buffer))
+    {
+      return 0;
+    }
+
+    memcpy(buffer, encoded.data(), encodedSize);
+    return encodedSize;
   }
 
   template <typename T>
