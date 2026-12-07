@@ -1696,9 +1696,20 @@ public:
    template <typename T> requires (std::is_base_of_v<SocketBase, T>)
    static void queueCancelAll(T *socket)
    {
-      requireFixedFileSocket(socket, "queueCancelAll");
+      int submitFD = -1;
+      bool useFixedFile = false;
+      if (resolveSocketSubmitFD(socket, "queueCancelAll", submitFD, useFixedFile) == false)
+      {
+        return;
+      }
+
       struct io_uring_sqe *sqe = getSQESafe();
-      io_uring_prep_cancel_fd(sqe, socket->fslot, IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_FD_FIXED);
+      unsigned flags = IORING_ASYNC_CANCEL_ALL;
+      if (useFixedFile)
+      {
+        flags |= IORING_ASYNC_CANCEL_FD_FIXED;
+      }
+      io_uring_prep_cancel_fd(sqe, submitFD, flags);
       setUserData(sqe, Operation::cancel, socketIdentity(socket), socket->ioGeneration);
    }
 

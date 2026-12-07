@@ -1931,6 +1931,78 @@ static void testCloseWaitsForPriorGenerationTimedRecvBeforeAddressReuse(TestSuit
   EXPECT_TRUE(suite, interfacer.replacementHasDefaultGeneration);
 }
 
+static void testQueueCancelAllSupportsRawAndFixedSocketFDs(TestSuite& suite)
+{
+  auto runCase = [&](bool fixedFile) {
+    pid_t child = fork();
+    if (child == 0)
+    {
+      int descriptors[2] = {-1, -1};
+      if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, descriptors) != 0)
+      {
+        _exit(2);
+      }
+
+      struct CancelInterface final : RingInterface
+      {
+        UnixStream stream;
+        TimeoutPacket deadline;
+        bool deadlineFired = false;
+
+        CancelInterface()
+        {
+          deadline.setTimeoutMs(50);
+        }
+
+        void timeoutHandler(TimeoutPacket *packet, int result) override
+        {
+          if (packet == &deadline && result == -ETIME)
+          {
+            deadlineFired = true;
+            Ring::exit = true;
+          }
+        }
+      } interfacer;
+
+      interfacer.stream.setUnixPairHalf(descriptors[0]);
+      if (!interfacer.stream.rBuffer.reserve(64))
+      {
+        _exit(4);
+      }
+      Ring::interfacer = &interfacer;
+      Ring::lifecycler = nullptr;
+      Ring::exit = false;
+      Ring::shuttingDown = false;
+      Ring::createRing(2, 32, 8, 4, -1, -1, 8);
+      if (fixedFile)
+      {
+        Ring::installFDIntoFixedFileSlot(&interfacer.stream);
+      }
+      Ring::queueRecv(&interfacer.stream, 0);
+      Ring::queueCancelAll(&interfacer.stream);
+      Ring::queueTimeout(&interfacer.deadline);
+      Ring::start();
+      const bool cancellationCompleted = !Ring::socketHasLifetimeOperations(&interfacer.stream);
+      Ring::shutdownForExec();
+      ::close(descriptors[1]);
+      _exit(interfacer.deadlineFired && cancellationCompleted ? 0 : 3);
+    }
+
+    EXPECT_TRUE(suite, child >= 0);
+    if (child < 0)
+    {
+      return;
+    }
+    int status = 0;
+    EXPECT_EQ(suite, waitpid(child, &status, 0), child);
+    EXPECT_TRUE(suite, WIFEXITED(status));
+    EXPECT_EQ(suite, WEXITSTATUS(status), 0);
+  };
+
+  runCase(false);
+  runCase(true);
+}
+
 static void testCloseRetiresPendingAcceptWithoutConnection(TestSuite& suite)
 {
   struct PendingAcceptCloseInterface final : RingInterface
@@ -2377,6 +2449,11 @@ int main()
     testCloseRetiresPendingShutdownWithoutStaleCallback(suite);
     return suite.finish("ring integration tests");
   }
+  if (std::getenv("BASICS_TEST_QUEUE_CANCEL_ALL_FD_MODE") != nullptr)
+  {
+    testQueueCancelAllSupportsRawAndFixedSocketFDs(suite);
+    return suite.finish("ring integration tests");
+  }
 
   testIsolatedWorkerRingPreservesProcessIntegration(suite);
   testEarlyManagedSignalMaskReachesWorkersAndRing(suite);
@@ -2388,6 +2465,7 @@ int main()
   testShutdownCompletionReportsKernelResult(suite);
   testShutdownAfterSendReachesTcpPeerEof(suite);
   testCloseRetiresPendingShutdownWithoutStaleCallback(suite);
+  testQueueCancelAllSupportsRawAndFixedSocketFDs(suite);
   testRawFDPollReadinessCancellationAndRace(suite);
   testRingletSendRecvAndTimeout(suite);
   testCanceledWaitidReachesOwner(suite);
