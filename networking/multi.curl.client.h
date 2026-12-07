@@ -2036,6 +2036,14 @@ private:
       }
       std::unique_ptr<Transfer> transfer = std::move(position->second);
       transfers.erase(position);
+      if (transfer->state == TransferState::resolving)
+      {
+         // A deadline can finish a transfer while its DNS query is still
+         // outstanding. The resolver holds this Transfer as its callback
+         // context, so retire the waiter while the Transfer is alive. cancel()
+         // delivers synchronously, and dnsCompleted ignores the erased ticket.
+         (void)resolver.cancel(transfer->dnsTicket);
+      }
 
       transfer->result.curlCode = curlCode;
       if (transfer->easy)
@@ -2529,7 +2537,14 @@ public:
       }
 
       transfers.emplace(ticket.identifier, std::move(transfer));
-      (void)startResolution(ticket.identifier);
+      std::shared_ptr<LifetimeState> lifetime = lifetimeState;
+      if (startResolution(ticket.identifier) && lifetime->alive)
+      {
+         // Arm the policy timer for the new transfer's first-byte and overall
+         // deadlines. Without this, a transfer still waiting on DNS is only
+         // timed once unrelated activity happens to refresh the timer.
+         refreshTimer();
+      }
       return ticket;
    }
 

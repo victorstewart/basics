@@ -915,6 +915,79 @@ static MultiCurlClient::Request plainRequest(const String& host, uint16_t port)
    return request;
 }
 
+class StalledDnsClient final : public AsyncDnsClient
+{
+private:
+
+   struct Waiter
+   {
+      Ticket ticket;
+      Callback callback;
+   };
+
+   Vector<Waiter> waiters;
+   uint64_t nextTicket = 1;
+
+public:
+
+   bool ready(void) const override
+   {
+      return true;
+   }
+
+   Ticket resolve(const String&, const String&, Family, Callback callback,
+                  TimePoint = TimePoint::max()) override
+   {
+      Ticket ticket {nextTicket++, 1};
+      waiters.push_back(Waiter {ticket, callback});
+      return ticket;
+   }
+
+   // Like AsyncDnsResolver::cancel: retire the waiter, then deliver canceled.
+   bool cancel(Ticket ticket) override
+   {
+      for (size_t index = 0; index < waiters.size(); ++index)
+      {
+         if (waiters[index].ticket.identifier == ticket.identifier &&
+             waiters[index].ticket.generation == ticket.generation)
+         {
+            Callback callback = waiters[index].callback;
+            waiters.erase(waiters.begin() + index);
+            Resolver::Result result;
+            result.status = Resolver::Status::canceled;
+            callback.function(callback.context, ticket, std::move(result));
+            return true;
+         }
+      }
+      return false;
+   }
+
+   size_t pending(void) const
+   {
+      return waiters.size();
+   }
+};
+
+static void testDeadlineDuringResolutionRetiresDnsWaiter(TestSuite& suite)
+{
+   // A transfer whose first-byte deadline passes while DNS is outstanding must
+   // not leave the resolver holding a pointer to the destroyed Transfer.
+   StalledDnsClient resolver;
+   Vector<MultiCurlClient::Request> requests;
+   MultiCurlClient::Request request = plainRequest("stalled.test", 9);
+   request.firstByteTimeout = std::chrono::milliseconds(50);
+   requests.push_back(std::move(request));
+
+   Vector<MultiCurlClient::Result> results = runCurlBatch(suite, resolver, {}, std::move(requests));
+   EXPECT_EQ(suite, results.size(), size_t(1));
+   if (results.size() == 1)
+   {
+      EXPECT_TRUE(suite, results[0].status == MultiCurlClient::Status::deadlineExceeded);
+      EXPECT_EQ(suite, results[0].curlCode, CURLE_OPERATION_TIMEDOUT);
+   }
+   EXPECT_EQ(suite, resolver.pending(), size_t(0));
+}
+
 static void testZeroTtlImmediateAndQueuedAdmission(TestSuite& suite)
 {
    HttpFixture available("zero", 0);
@@ -1739,6 +1812,7 @@ int main()
    testResetAndActiveShutdownBarriers(suite, true);
    testResetAndActiveShutdownBarriers(suite, false);
    testZeroTtlImmediateAndQueuedAdmission(suite);
+   testDeadlineDuringResolutionRetiresDnsWaiter(suite);
    testOptInResponsePrefixKeepsErrorsStrict(suite);
    testIpv6LiteralCanonicalizationAndPolicy(suite);
    testRealHappyEyeballsFamilyFallback(suite);
