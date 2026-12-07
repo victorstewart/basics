@@ -328,6 +328,36 @@ static void testMessageHelpers(TestSuite& suite)
   EXPECT_EQ(suite, pairs.size(), size_t(2));
   EXPECT_EQ(suite, pairs[0], std::string("alpha=one"));
   EXPECT_EQ(suite, pairs[1], std::string("beta=two"));
+
+  // tableHandler joins key '.' subkey; both may be 255 bytes, so the joined
+  // key can reach 511 bytes and must reach the handler whole.
+  std::string longKey(200, 'k');
+  std::string longSubkey(200, 's');
+  String compositeBytes;
+  uint32_t compositeHeaderOffset = Message::appendHeader(compositeBytes, PrimitiveTopic::table);
+  Message::appendKey(compositeBytes, reinterpret_cast<const uint8_t *>(longKey.data()), uint8_t(longKey.size()));
+  Message::appendKey(compositeBytes, reinterpret_cast<const uint8_t *>(longSubkey.data()), uint8_t(longSubkey.size()));
+  Message::appendValue(compositeBytes, reinterpret_cast<const uint8_t *>("v"), uint32_t(1));
+  Message::appendKey(compositeBytes, reinterpret_cast<const uint8_t *>("x"), uint8_t(1));
+  Message::appendValue(compositeBytes, reinterpret_cast<const uint8_t *>("w"), uint32_t(1));
+  Message::finish(compositeBytes, compositeHeaderOffset);
+
+  Message *compositeMessage = reinterpret_cast<Message *>(compositeBytes.data());
+  std::vector<std::string> composites;
+  uint8_t *compositeCursor = compositeMessage->args;
+  Message::tableHandler(compositeCursor, compositeMessage->terminal(), [&](uint8_t *compositeKey, uint32_t compositeKeySize, uint8_t *value, uint32_t valueSize) -> void {
+    std::string entry(reinterpret_cast<char *>(compositeKey), compositeKeySize);
+    entry.push_back('=');
+    entry.append(reinterpret_cast<char *>(value), valueSize);
+    composites.push_back(entry);
+  });
+  EXPECT_EQ(suite, composites.size(), size_t(2));
+  if (composites.size() == 2)
+  {
+    EXPECT_EQ(suite, composites[0].size(), size_t(200 + 1 + 200 + 2));
+    EXPECT_TRUE(suite, composites[0] == longKey + "." + longSubkey + "=v");
+    EXPECT_TRUE(suite, composites[1] == longKey + ".x=w");
+  }
 }
 
 static void testIpSocketAndArpHelpers(TestSuite& suite)

@@ -422,7 +422,10 @@ public:
     uint8_t *key;
     uint8_t keySize = extractArg<ArgumentNature::variable, uint8_t>(workingBuffer, key);
 
-    static uint8_t compositeKey[256];
+    // key, '.', subkey: both sizes are uint8_t, so 255 + 1 + 255 bytes.
+    // Per call so concurrent handlers never share the composite key.
+    uint8_t compositeKey[(2 * UINT8_MAX) + 1];
+    static_assert(sizeof(compositeKey) == 511);
 
     memcpy(compositeKey, key, keySize);
     memset(compositeKey + keySize, '.', 1);
@@ -433,10 +436,11 @@ public:
       uint8_t subkeySize = extractArg<ArgumentNature::variable, uint8_t>(workingBuffer, subkey);
 
       memcpy(compositeKey + keySize + 1, subkey, subkeySize);
+      uint32_t compositeKeySize = uint32_t(keySize) + 1 + subkeySize;
 
       if constexpr (options == TableItOptions::justKeys)
       {
-        handler(compositeKey, keySize + 1 + subkeySize);
+        handler(compositeKey, compositeKeySize);
       }
       else if constexpr (options == TableItOptions::keysAndValues)
       {
@@ -445,13 +449,13 @@ public:
           uint8_t *value;
           uint32_t valueSize = extractArg<ArgumentNature::variable, uint32_t>(workingBuffer, value);
 
-          handler(compositeKey, keySize + 1 + subkeySize, value, valueSize);
+          handler(compositeKey, compositeKeySize, value, valueSize);
         }
         else
         {
           FixedValueType value;
           extractArg<ArgumentNature::fixed, FixedValueType>(workingBuffer, value);
-          handler(compositeKey, keySize + 1 + subkeySize, value);
+          handler(compositeKey, compositeKeySize, value);
         }
       }
 
