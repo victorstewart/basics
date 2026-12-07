@@ -35,7 +35,9 @@ private:
   uint64_t logicalWriteFlushByteBudget = 0;
   uint64_t committedLogicalWriteBytes = 0;
   bool flushBeforeNextMutation = false;
-  bytell_hash_map<String, tidesdb_column_family_t *> columnFamilies;
+  // bytell_hash_map seeds per thread. A store can move from its opening thread
+  // to a serialized persistence worker, so cached names need one seed.
+  bytell_hash_map_with_policy<String, tidesdb_column_family_t *, Hasher::SeedPolicy::global_shared> columnFamilies;
 
   static uint64_t saturatingAdd(uint64_t left, uint64_t right)
   {
