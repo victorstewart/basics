@@ -2,13 +2,21 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "tests/test_support.h"
 
+#include <algorithm>
+#include <array>
+#include <chrono>
 #include <cerrno>
+#include <cstdarg>
 #include <filesystem>
 #include <fstream>
+#include <fcntl.h>
 #include <linux/if_link.h>
 #include <net/if.h>
 #include <string_view>
 #include <sys/wait.h>
+#include <sys/mount.h>
+#include <signal.h>
+#include <sched.h>
 #include <unistd.h>
 
 #include "ebpf/program.h"
@@ -28,13 +36,151 @@
 #include "networking/eth.h"
 #include "networking/netlink.h"
 
+namespace PreattachedTraceIntercept {
+
+struct DiagnosticFDTable {
+  std::array<unsigned int, 64> entries = {};
+
+  void insert(int fd)
+  {
+    if (fd < 0)
+    {
+      return;
+    }
+    const unsigned int encoded = static_cast<unsigned int>(fd) + 1;
+    for (unsigned int& entry : entries)
+    {
+      if (entry == encoded)
+      {
+        return;
+      }
+      if (entry == 0)
+      {
+        entry = encoded;
+        return;
+      }
+    }
+  }
+
+  bool contains(int fd) const
+  {
+    if (fd < 0)
+    {
+      return false;
+    }
+    const unsigned int encoded = static_cast<unsigned int>(fd) + 1;
+    return std::find(entries.begin(), entries.end(), encoded) != entries.end();
+  }
+
+  size_t erase(int fd)
+  {
+    if (fd < 0)
+    {
+      return 0;
+    }
+    const unsigned int encoded = static_cast<unsigned int>(fd) + 1;
+    auto entry = std::find(entries.begin(), entries.end(), encoded);
+    if (entry == entries.end())
+    {
+      return 0;
+    }
+    *entry = 0;
+    return 1;
+  }
+
+  void clear()
+  {
+    entries.fill(0);
+  }
+
+  bool empty() const
+  {
+    return std::all_of(entries.begin(), entries.end(), [](unsigned int entry) {
+      return entry == 0;
+    });
+  }
+};
+
+static std::string redirectedPath;
+static bool redirectEnabled = false;
+// The linker wrappers run during allocator initialization, before dynamic C++
+// initialization is complete. This table must therefore remain allocation-free
+// and valid from zero-initialized storage.
+static DiagnosticFDTable diagnosticFDs = {};
+static uint64_t opens = 0;
+static uint64_t writes = 0;
+static uint64_t closes = 0;
+
+static void resetCounts()
+{
+  opens = 0;
+  writes = 0;
+  closes = 0;
+}
+
+static bool redirects(const char *path)
+{
+  return redirectEnabled && redirectedPath.empty() == false && path != nullptr &&
+         strcmp(path, "/switchboard.attach.log") == 0;
+}
+
+} // namespace PreattachedTraceIntercept
+
+extern "C" int __real_open(const char *path, int flags, ...);
+extern "C" ssize_t __real_write(int fd, const void *buffer, size_t count);
+extern "C" int __real_close(int fd);
+
+extern "C" int __wrap_open(const char *path, int flags, ...)
+{
+  if ((flags & O_CREAT) == 0 && (flags & O_TMPFILE) != O_TMPFILE)
+  {
+    return __real_open(path, flags);
+  }
+
+  va_list arguments;
+  va_start(arguments, flags);
+  const mode_t mode = static_cast<mode_t>(va_arg(arguments, int));
+  va_end(arguments);
+
+  if (PreattachedTraceIntercept::redirects(path) == false)
+  {
+    return __real_open(path, flags, mode);
+  }
+  int fd = __real_open(PreattachedTraceIntercept::redirectedPath.c_str(), flags, mode);
+  if (fd >= 0)
+  {
+    PreattachedTraceIntercept::diagnosticFDs.insert(fd);
+    PreattachedTraceIntercept::opens += 1;
+  }
+  return fd;
+}
+
+extern "C" ssize_t __wrap_write(int fd, const void *buffer, size_t count)
+{
+  if (PreattachedTraceIntercept::diagnosticFDs.contains(fd))
+  {
+    PreattachedTraceIntercept::writes += 1;
+  }
+  return __real_write(fd, buffer, count);
+}
+
+extern "C" int __wrap_close(int fd)
+{
+  if (PreattachedTraceIntercept::diagnosticFDs.erase(fd) != 0)
+  {
+    PreattachedTraceIntercept::closes += 1;
+  }
+  return __real_close(fd);
+}
+
 namespace {
 
 constexpr const char *kProgramName = "xdp_pass";
 constexpr const char *kTCXProgramName = "tcx_pass";
 constexpr const char *kMapName = "counters";
-constexpr const char *kOverlapMap4Name = "owned_routable_prefixes4";
-constexpr const char *kOverlapMap6Name = "owned_routable_prefixes6";
+// Exact kernel names intentionally collide under prefix comparison.
+constexpr const char *kOverlapMap4Name = "wh_egress4";
+constexpr const char *kOverlapMap6Name = "wh_egress";
 
 class ScopedTempDirectory {
 private:
@@ -182,6 +328,9 @@ static bool compileFixtureProgram(CompiledProgramFixture& fixture)
     << "SEC(\"xdp\")\n"
     << "int " << kProgramName << "(struct xdp_md *ctx)\n"
     << "{\n"
+    << "  __u32 key = 0;\n"
+    << "  __u64 *counter = bpf_map_lookup_elem(&" << kMapName << ", &key);\n"
+    << "  if (counter) { *counter += 1; }\n"
     << "  return XDP_PASS;\n"
     << "}\n"
     << "\n"
@@ -208,7 +357,7 @@ static bool compileFixtureProgram(CompiledProgramFixture& fixture)
   return exitCode == 0;
 }
 
-static bool compileTruncatedMapFixtureProgram(CompiledProgramFixture& fixture)
+static bool compileTruncatedMapFixtureProgram(CompiledProgramFixture& fixture, uint32_t maxEntries)
 {
   if (fixture.tempDirectory.valid() == false)
   {
@@ -238,23 +387,31 @@ static bool compileTruncatedMapFixtureProgram(CompiledProgramFixture& fixture)
     << "  __u32 addr[4];\n"
     << "};\n"
     << "\n"
+    // Put the shorter name first: the pre-fix prefix fallback would return it
+    // for the later wh_egress4 request.
     << "struct {\n"
     << "  __uint(type, BPF_MAP_TYPE_HASH);\n"
-    << "  __uint(max_entries, 4);\n"
-    << "  __type(key, struct key4);\n"
-    << "  __type(value, __u8);\n"
-    << "} " << kOverlapMap4Name << " SEC(\".maps\");\n"
-    << "\n"
-    << "struct {\n"
-    << "  __uint(type, BPF_MAP_TYPE_HASH);\n"
-    << "  __uint(max_entries, 4);\n"
+    << "  __uint(max_entries, " << maxEntries << ");\n"
     << "  __type(key, struct key6);\n"
     << "  __type(value, __u8);\n"
     << "} " << kOverlapMap6Name << " SEC(\".maps\");\n"
     << "\n"
+    << "struct {\n"
+    << "  __uint(type, BPF_MAP_TYPE_HASH);\n"
+    << "  __uint(max_entries, " << maxEntries << ");\n"
+    << "  __type(key, struct key4);\n"
+    << "  __type(value, __u8);\n"
+    << "} " << kOverlapMap4Name << " SEC(\".maps\");\n"
+    << "\n"
     << "SEC(\"xdp\")\n"
     << "int " << kProgramName << "(struct xdp_md *ctx)\n"
     << "{\n"
+    << "  struct key4 key4 = {};\n"
+    << "  struct key6 key6 = {};\n"
+    << "  __u8 *value6 = bpf_map_lookup_elem(&" << kOverlapMap6Name << ", &key6);\n"
+    << "  __u8 *value4 = bpf_map_lookup_elem(&" << kOverlapMap4Name << ", &key4);\n"
+    << "  if (value6) { *value6 += 1; }\n"
+    << "  if (value4) { *value4 += 1; }\n"
     << "  return XDP_PASS;\n"
     << "}\n"
     << "\n"
@@ -611,7 +768,300 @@ static void testTCXLinkAttach(EBPFTestContext& context, const CompiledProgramFix
   removeVeth();
 }
 
-static void testPreattachedMapReopenDisambiguatesTruncatedNames(EBPFTestContext& context, const CompiledProgramFixture& fixture)
+struct ScopedPrivateBPFFS {
+  ScopedTempDirectory directory;
+  bool mounted = false;
+
+  bool open()
+  {
+    if (directory.valid() == false || unshare(CLONE_NEWNS) != 0)
+    {
+      return false;
+    }
+    (void)mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr);
+    std::error_code error;
+    std::filesystem::create_directory(directory.child("bpffs"), error);
+    if (error)
+    {
+      return false;
+    }
+    mounted = mount("bpffs", directory.child("bpffs").c_str(), "bpf", 0, nullptr) == 0;
+    return mounted;
+  }
+
+  std::string pinPath() const
+  {
+    return directory.child("bpffs/tcx-retained");
+  }
+
+  ~ScopedPrivateBPFFS()
+  {
+    if (mounted)
+    {
+      (void)umount2(directory.child("bpffs").c_str(), MNT_DETACH);
+    }
+  }
+};
+
+static bool childOwnsTCX(const std::string& deviceName,
+                         const CompiledProgramFixture& fixture,
+                         int readyWrite,
+                         int releaseRead)
+{
+  NetDevice device = {};
+  initializeNetDevice(device);
+  device.name.assign(deviceName.c_str(), deviceName.size());
+  device.getInfo();
+  BPFProgram *program = device.attachBPF(BPF_TCX_EGRESS, fixture.objectPath, String(kTCXProgramName));
+  if (program == nullptr)
+  {
+    return false;
+  }
+
+  __u32 programID = 0;
+  __u32 linkID = 0;
+  struct bpf_prog_query_opts query = {};
+  query.sz = sizeof(query);
+  query.prog_ids = &programID;
+  query.link_ids = &linkID;
+  query.prog_cnt = 1;
+  if (bpf_prog_query_opts(device.ifidx, BPF_TCX_EGRESS, &query) != 0
+      || query.prog_cnt != 1 || programID == 0 || linkID == 0
+      || write(readyWrite, &programID, sizeof(programID)) != sizeof(programID))
+  {
+    return false;
+  }
+
+  char release = 0;
+  (void)read(releaseRead, &release, sizeof(release));
+  return true;
+}
+
+static bool startTCXOwner(const std::string& deviceName,
+                          const CompiledProgramFixture& fixture,
+                          pid_t& child,
+                          int& releaseWrite,
+                          __u32& programID)
+{
+  int ready[2] = {-1, -1};
+  int release[2] = {-1, -1};
+  if (pipe(ready) != 0 || pipe(release) != 0)
+  {
+    if (ready[0] >= 0) { close(ready[0]); }
+    if (ready[1] >= 0) { close(ready[1]); }
+    if (release[0] >= 0) { close(release[0]); }
+    if (release[1] >= 0) { close(release[1]); }
+    return false;
+  }
+  child = fork();
+  if (child == 0)
+  {
+    close(ready[0]);
+    close(release[1]);
+    bool attached = childOwnsTCX(deviceName, fixture, ready[1], release[0]);
+    _exit(attached ? 0 : 1);
+  }
+  if (child < 0)
+  {
+    close(ready[0]);
+    close(ready[1]);
+    close(release[0]);
+    close(release[1]);
+    return false;
+  }
+  close(ready[1]);
+  close(release[0]);
+  releaseWrite = release[1];
+  ssize_t received = read(ready[0], &programID, sizeof(programID));
+  close(ready[0]);
+  if (received == sizeof(programID) && programID != 0)
+  {
+    return true;
+  }
+  (void)kill(child, SIGKILL);
+  close(releaseWrite);
+  releaseWrite = -1;
+  int status = 0;
+  (void)waitpid(child, &status, 0);
+  child = -1;
+  return false;
+}
+
+static int stopTCXOwner(pid_t child, int releaseWrite, bool killOwner)
+{
+  if (child <= 0)
+  {
+    if (releaseWrite >= 0) { close(releaseWrite); }
+    return -1;
+  }
+  if (killOwner)
+  {
+    // Kill before closing the release pipe: a successful exit would exercise
+    // normal destructor cleanup instead of last-reference process exit.
+    (void)kill(child, SIGKILL);
+    if (releaseWrite >= 0) { close(releaseWrite); }
+  }
+  else if (releaseWrite >= 0)
+  {
+    char release = 1;
+    (void)write(releaseWrite, &release, sizeof(release));
+    close(releaseWrite);
+  }
+  int status = 0;
+  return waitpid(child, &status, 0) == child ? status : -1;
+}
+
+static void testTCXRetentionIdentity(EBPFTestContext& context, const CompiledProgramFixture& fixture)
+{
+  if (haveRuntimeLoadSupport() == false)
+  {
+    context.skip("TCX retention requires root or CAP_BPF on this host");
+    return;
+  }
+  ScopedPrivateBPFFS bpffs = {};
+  if (bpffs.open() == false)
+  {
+    context.skip("private bpffs mount is unavailable for TCX retention coverage");
+    return;
+  }
+
+  std::string deviceName = "brtn" + std::to_string(getpid());
+  std::string peerName = "brtp" + std::to_string(getpid());
+  deviceName.resize(std::min(deviceName.size(), size_t(IFNAMSIZ - 1)));
+  peerName.resize(std::min(peerName.size(), size_t(IFNAMSIZ - 1)));
+  if (runCommand({"ip", "link", "add", deviceName, "type", "veth", "peer", "name", peerName}) != 0)
+  {
+    context.skip("TCX retention veth creation is unavailable on this host");
+    return;
+  }
+  auto removeVeth = [&] { (void)runCommand({"ip", "link", "del", deviceName}); };
+  NetDevice device = {};
+  initializeNetDevice(device);
+  device.name.assign(deviceName.c_str(), deviceName.size());
+  device.getInfo();
+  if (device.ifidx == 0)
+  {
+    removeVeth();
+    context.skip("TCX retention veth lookup failed");
+    return;
+  }
+
+  // No pin: SIGKILL closes the sole link FD, so the exact pair must disappear.
+  pid_t child = -1;
+  int releaseWrite = -1;
+  __u32 programID = 0;
+  if (startTCXOwner(deviceName, fixture, child, releaseWrite, programID) == false)
+  {
+    removeVeth();
+    context.skip("TCX owner child could not attach");
+    return;
+  }
+  BPFProgram::TCXIdentity identity = {};
+  EXPECT_TRUE(context.suite(), BPFProgram::openTCXIdentity(device.ifidx, BPF_TCX_EGRESS, programID, identity));
+  BPFProgram::closeTCXIdentity(identity);
+  int ownerStatus = stopTCXOwner(child, releaseWrite, true);
+  EXPECT_TRUE(context.suite(), ownerStatus != -1 && WIFSIGNALED(ownerStatus));
+  EXPECT_EQ(context.suite(), WTERMSIG(ownerStatus), SIGKILL);
+  EXPECT_FALSE(context.suite(), BPFProgram::openTCXIdentity(device.ifidx, BPF_TCX_EGRESS, programID, identity));
+
+  // Pinning the exact validated link retains it across the owner SIGKILL.
+  child = -1;
+  releaseWrite = -1;
+  programID = 0;
+  if (startTCXOwner(deviceName, fixture, child, releaseWrite, programID) == false
+      || BPFProgram::openTCXIdentity(device.ifidx, BPF_TCX_EGRESS, programID, identity) == false)
+  {
+    stopTCXOwner(child, releaseWrite, true);
+    removeVeth();
+    context.skip("TCX retained owner setup failed");
+    return;
+  }
+  EXPECT_EQ(context.suite(), bpf_obj_pin(identity.linkFD, bpffs.pinPath().c_str()), 0);
+  BPFProgram::closeTCXIdentity(identity);
+  ownerStatus = stopTCXOwner(child, releaseWrite, true);
+  EXPECT_TRUE(context.suite(), ownerStatus != -1 && WIFSIGNALED(ownerStatus));
+  EXPECT_EQ(context.suite(), WTERMSIG(ownerStatus), SIGKILL);
+  EXPECT_TRUE(context.suite(), BPFProgram::openTCXIdentity(device.ifidx, BPF_TCX_EGRESS, programID, identity));
+  int pinnedFD = bpf_obj_get(bpffs.pinPath().c_str());
+  EXPECT_TRUE(context.suite(), pinnedFD >= 0);
+  if (pinnedFD >= 0)
+  {
+    close(pinnedFD);
+  }
+  BPFProgram::closeTCXIdentity(identity);
+
+  // A preattached owner may close its borrowed reference without detaching
+  // the link retained by the pin.
+  BPFProgram adopted = {};
+  EXPECT_TRUE(context.suite(), adopted.loadPreattached(BPF_TCX_EGRESS, device.ifidx, programID, fixture.objectPath));
+  adopted.close();
+  EXPECT_TRUE(context.suite(), BPFProgram::openTCXIdentity(device.ifidx, BPF_TCX_EGRESS, programID, identity));
+  BPFProgram::closeTCXIdentity(identity);
+
+  // A wrong expected ID is rejected while the target still has one valid pair.
+  BPFProgram::TCXIdentity wrongProgram = {};
+  EXPECT_FALSE(context.suite(), BPFProgram::openTCXIdentity(device.ifidx, BPF_TCX_EGRESS, programID + 1, wrongProgram));
+
+  // A second TCX link makes the target attachment ambiguous. The helper
+  // rejects it instead of choosing an arbitrary link.
+  BPFProgram competing = {};
+  EXPECT_TRUE(context.suite(), competing.loadAttach(BPF_TCX_EGRESS, device.ifidx, fixture.objectPath, String(kTCXProgramName)));
+  BPFProgram::TCXIdentity ambiguous = {};
+  EXPECT_FALSE(context.suite(), BPFProgram::openTCXIdentity(device.ifidx, BPF_TCX_EGRESS, programID, ambiguous));
+  competing.detach();
+  EXPECT_TRUE(context.suite(), BPFProgram::openTCXIdentity(device.ifidx, BPF_TCX_EGRESS, programID, identity));
+  BPFProgram::closeTCXIdentity(identity);
+
+  // The target-scoped helper must neither select a peer-interface link nor
+  // detach the surviving good attachment on an identity mismatch.
+  NetDevice peer = {};
+  initializeNetDevice(peer);
+  peer.name.assign(peerName.c_str(), peerName.size());
+  peer.getInfo();
+  BPFProgram::TCXIdentity wrong = {};
+  EXPECT_FALSE(context.suite(), BPFProgram::openTCXIdentity(peer.ifidx, BPF_TCX_EGRESS, programID, wrong));
+  EXPECT_TRUE(context.suite(), BPFProgram::openTCXIdentity(device.ifidx, BPF_TCX_EGRESS, programID, identity));
+
+  BPFProgram explicitAdoption = {};
+  EXPECT_TRUE(context.suite(), explicitAdoption.loadPreattached(BPF_TCX_EGRESS, device.ifidx, programID, fixture.objectPath));
+  explicitAdoption.detach();
+  BPFProgram::closeTCXIdentity(identity);
+  EXPECT_EQ(context.suite(), unlink(bpffs.pinPath().c_str()), 0);
+  EXPECT_FALSE(context.suite(), BPFProgram::openTCXIdentity(device.ifidx, BPF_TCX_EGRESS, programID, identity));
+
+  // An owned TCX wrapper also must issue BPF_LINK_DETACH when a pin keeps
+  // its link alive. A close-only destroy leaves this pair attached.
+  BPFProgram *owned = device.attachBPF(BPF_TCX_EGRESS, fixture.objectPath, String(kTCXProgramName));
+  EXPECT_TRUE(context.suite(), owned != nullptr);
+  __u32 ownedProgramID = 0;
+  BPFProgram::TCXIdentity ownedIdentity = {};
+  bool openedOwnedIdentity = owned != nullptr
+                          && BPFProgram::openTCXIdentity(device.ifidx, BPF_TCX_EGRESS, 0, ownedIdentity);
+  EXPECT_TRUE(context.suite(), openedOwnedIdentity);
+  if (openedOwnedIdentity)
+  {
+    ownedProgramID = ownedIdentity.programID;
+    EXPECT_EQ(context.suite(), bpf_obj_pin(ownedIdentity.linkFD, bpffs.pinPath().c_str()), 0);
+    BPFProgram::closeTCXIdentity(ownedIdentity);
+    device.detachBPF(BPF_TCX_EGRESS);
+    EXPECT_FALSE(context.suite(), BPFProgram::openTCXIdentity(device.ifidx, BPF_TCX_EGRESS, ownedProgramID, ownedIdentity));
+    BPFProgram::closeTCXIdentity(ownedIdentity);
+    int detachedPinFD = bpf_obj_get(bpffs.pinPath().c_str());
+    EXPECT_TRUE(context.suite(), detachedPinFD >= 0);
+    if (detachedPinFD >= 0) { close(detachedPinFD); }
+    EXPECT_EQ(context.suite(), unlink(bpffs.pinPath().c_str()), 0);
+  }
+  else
+  {
+    BPFProgram::closeTCXIdentity(ownedIdentity);
+    if (owned != nullptr) { device.detachBPF(BPF_TCX_EGRESS); }
+  }
+  removeVeth();
+}
+
+static void testPreattachedMapReopenDisambiguatesCollidingNames(EBPFTestContext& context,
+                                                                  const CompiledProgramFixture& attachedFixture,
+                                                                  const CompiledProgramFixture& reopenedFixture)
 {
   if (haveRuntimeLoadSupport() == false)
   {
@@ -642,7 +1092,7 @@ static void testPreattachedMapReopenDisambiguatesTruncatedNames(EBPFTestContext&
     return;
   }
 
-  BPFProgram *attached = loopback.attachXDP(fixture.objectPath, String(kProgramName), XDP_FLAGS_UPDATE_IF_NOEXIST | XDP_FLAGS_SKB_MODE);
+  BPFProgram *attached = loopback.attachXDP(attachedFixture.objectPath, String(kProgramName), XDP_FLAGS_UPDATE_IF_NOEXIST | XDP_FLAGS_SKB_MODE);
   if (attached == nullptr)
   {
     context.skip("loopback XDP attach failed on this host");
@@ -653,7 +1103,9 @@ static void testPreattachedMapReopenDisambiguatesTruncatedNames(EBPFTestContext&
   initializeNetDevice(reopenedDevice);
   reopenedDevice.name = "lo"_ctv;
   reopenedDevice.getInfo();
-  BPFProgram *reopened = reopenedDevice.loadPreattachedProgram(BPF_XDP, fixture.objectPath);
+  // The reopened ELF intentionally requests smaller allocation settings. Exact
+  // name plus schema must still recover the originally attached map.
+  BPFProgram *reopened = reopenedDevice.loadPreattachedProgram(BPF_XDP, reopenedFixture.objectPath);
   if (reopened == nullptr)
   {
     loopback.detachXDP();
@@ -716,8 +1168,178 @@ static void testPreattachedMapReopenDisambiguatesTruncatedNames(EBPFTestContext&
   expectKeySizeForMap(kOverlapMap4Name, 8);
   expectKeySizeForMap(kOverlapMap6Name, 20);
 
+  bool missingCalled = false;
+  reopened->openMap("wh_egres"_ctv, [&] (int mapFD) -> void {
+    missingCalled = true;
+    EXPECT_EQ(context.suite(), mapFD, -1);
+  });
+  EXPECT_TRUE(context.suite(), missingCalled);
+
   reopenedDevice.detachXDP();
   loopback.detachXDP();
+}
+
+static void testPreattachedMapLoggingIsReleaseGated(EBPFTestContext& context, const CompiledProgramFixture& fixture)
+{
+  if (haveRuntimeLoadSupport() == false)
+  {
+    context.skip("preattached trace test requires root or CAP_BPF on this host");
+    return;
+  }
+
+  ScopedTempDirectory traceDirectory = {};
+  if (traceDirectory.valid() == false)
+  {
+    context.skip("preattached trace test temporary directory is unavailable");
+    return;
+  }
+
+  // The linker wrappers redirect only this diagnostic literal. They are armed
+  // before the actual attach/reopen so a debug build never writes the
+  // production trace path either.
+  PreattachedTraceIntercept::redirectedPath = traceDirectory.child("switchboard.attach.log");
+  PreattachedTraceIntercept::diagnosticFDs.clear();
+  PreattachedTraceIntercept::resetCounts();
+  PreattachedTraceIntercept::redirectEnabled = true;
+
+  NetDevice loopback = {};
+  initializeNetDevice(loopback);
+  loopback.name = "lo"_ctv;
+  loopback.getInfo();
+  if (loopback.ifidx == 0)
+  {
+    PreattachedTraceIntercept::redirectedPath.clear();
+    context.skip("loopback interface lookup failed");
+    return;
+  }
+
+  __u32 existingProgramID = 0;
+  if (bpf_xdp_query_id(loopback.ifidx, XDP_FLAGS_SKB_MODE, &existingProgramID) != 0 || existingProgramID != 0)
+  {
+    PreattachedTraceIntercept::redirectedPath.clear();
+    context.skip("loopback is unavailable for isolated preattached trace coverage");
+    return;
+  }
+
+  BPFProgram *attached = loopback.attachXDP(fixture.objectPath,
+                                              String(kProgramName),
+                                              XDP_FLAGS_UPDATE_IF_NOEXIST | XDP_FLAGS_SKB_MODE);
+  if (attached == nullptr)
+  {
+    PreattachedTraceIntercept::redirectedPath.clear();
+    context.skip("loopback XDP attach failed for preattached trace coverage");
+    return;
+  }
+
+  uint32_t key = 17;
+  uint64_t expectedValue = 0xB0F17ULL;
+  bool seeded = false;
+  attached->openMap(String(kMapName), [&](int mapFD) {
+    seeded = mapFD >= 0 && bpf_map_update_elem(mapFD, &key, &expectedValue, BPF_ANY) == 0;
+  });
+  if (seeded == false)
+  {
+    loopback.detachXDP();
+    PreattachedTraceIntercept::redirectedPath.clear();
+    context.skip("attached map could not be seeded for preattached trace coverage");
+    return;
+  }
+
+  NetDevice reopenedDevice = {};
+  initializeNetDevice(reopenedDevice);
+  reopenedDevice.name = "lo"_ctv;
+  reopenedDevice.getInfo();
+  BPFProgram *reopened = reopenedDevice.loadPreattachedProgram(BPF_XDP, fixture.objectPath);
+  if (reopened == nullptr)
+  {
+    loopback.detachXDP();
+    PreattachedTraceIntercept::redirectedPath.clear();
+    context.skip("loopback preattached reopen failed for trace coverage");
+    return;
+  }
+
+  // Exclude attach/reopen progress from the measurement. Each sample now
+  // performs only successful preattached openMap resolutions and readback.
+  PreattachedTraceIntercept::resetCounts();
+  constexpr uint32_t samples = 30;
+  constexpr uint32_t opensPerSample = 128;
+  std::vector<uint64_t> elapsedUs = {};
+  elapsedUs.reserve(samples);
+  std::vector<uint64_t> cpuUs = {};
+  cpuUs.reserve(samples);
+  bool allResolved = true;
+  for (uint32_t sample = 0; sample < samples; ++sample)
+  {
+    timespec cpuStarted = {};
+    EXPECT_EQ(context.suite(), clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpuStarted), 0);
+    const auto started = std::chrono::steady_clock::now();
+    for (uint32_t open = 0; open < opensPerSample; ++open)
+    {
+      bool resolved = false;
+      reopened->openMap(String(kMapName), [&](int mapFD) {
+        struct bpf_map_info info = {};
+        __u32 infoLength = sizeof(info);
+        uint64_t actualValue = 0;
+        resolved = mapFD >= 0 &&
+                   bpf_map_get_info_by_fd(mapFD, &info, &infoLength) == 0 &&
+                   objectNameMatches(kMapName, info.name) &&
+                   bpf_map_lookup_elem(mapFD, &key, &actualValue) == 0 &&
+                   actualValue == expectedValue;
+      });
+      allResolved = allResolved && resolved;
+    }
+    const auto finished = std::chrono::steady_clock::now();
+    timespec cpuFinished = {};
+    EXPECT_EQ(context.suite(), clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpuFinished), 0);
+    elapsedUs.push_back(uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(finished - started).count()));
+    cpuUs.push_back(uint64_t((cpuFinished.tv_sec - cpuStarted.tv_sec) * 1000000000LL +
+                            cpuFinished.tv_nsec - cpuStarted.tv_nsec) / 1000);
+  }
+
+  EXPECT_TRUE(context.suite(), allResolved);
+#if BASICS_DEBUG
+  const uint64_t expectedTraceRecords = uint64_t(samples) * opensPerSample * 2;
+  EXPECT_EQ(context.suite(), PreattachedTraceIntercept::opens, expectedTraceRecords);
+  EXPECT_EQ(context.suite(), PreattachedTraceIntercept::writes, expectedTraceRecords * 2);
+  EXPECT_EQ(context.suite(), PreattachedTraceIntercept::closes, expectedTraceRecords);
+#else
+  EXPECT_EQ(context.suite(), PreattachedTraceIntercept::opens, 0U);
+  EXPECT_EQ(context.suite(), PreattachedTraceIntercept::writes, 0U);
+  EXPECT_EQ(context.suite(), PreattachedTraceIntercept::closes, 0U);
+#endif
+
+  std::cout << "PREATTACHED_TRACE_SAMPLE_US";
+  for (uint64_t sample : elapsedUs)
+  {
+    std::cout << ' ' << sample;
+  }
+  std::cout << '\n';
+  std::cout << "PREATTACHED_TRACE_CPU_SAMPLE_US";
+  for (uint64_t sample : cpuUs)
+  {
+    std::cout << ' ' << sample;
+  }
+  std::cout << '\n';
+  std::vector<uint64_t> sortedElapsedUs = elapsedUs;
+  std::sort(sortedElapsedUs.begin(), sortedElapsedUs.end());
+  std::sort(cpuUs.begin(), cpuUs.end());
+  std::cout << "PREATTACHED_TRACE_P95_US "
+            << sortedElapsedUs[(sortedElapsedUs.size() * 95 + 99) / 100 - 1] << '\n';
+  std::cout << "PREATTACHED_TRACE_CPU_P95_US "
+            << cpuUs[(cpuUs.size() * 95 + 99) / 100 - 1] << '\n';
+  std::cout << "PREATTACHED_TRACE_COUNTS open=" << PreattachedTraceIntercept::opens
+            << " write=" << PreattachedTraceIntercept::writes
+            << " close=" << PreattachedTraceIntercept::closes << '\n';
+
+  reopenedDevice.detachXDP();
+  loopback.detachXDP();
+  __u32 remainingProgramID = 0;
+  EXPECT_EQ(context.suite(), bpf_xdp_query_id(loopback.ifidx, XDP_FLAGS_SKB_MODE, &remainingProgramID), 0);
+  EXPECT_EQ(context.suite(), remainingProgramID, 0U);
+  EXPECT_TRUE(context.suite(), PreattachedTraceIntercept::diagnosticFDs.empty());
+  PreattachedTraceIntercept::redirectEnabled = false;
+  PreattachedTraceIntercept::diagnosticFDs.clear();
+  PreattachedTraceIntercept::redirectedPath.clear();
 }
 
 } // namespace
@@ -733,6 +1355,37 @@ int main()
     return context.finish();
   }
 
+  const char *only = getenv("BASICS_TEST_ONLY");
+  if (only != nullptr && strcmp(only, "preattached-logging") == 0)
+  {
+    testPreattachedMapLoggingIsReleaseGated(context, fixture);
+    return context.finish();
+  }
+  if (only != nullptr && strcmp(only, "tcx-retention") == 0)
+  {
+    CompiledProgramFixture tcxFixture;
+    if (compileTCXFixtureProgram(tcxFixture) == false)
+    {
+      context.skip("clang with TCX BPF support is unavailable");
+      return context.finish();
+    }
+    testTCXRetentionIdentity(context, tcxFixture);
+    return context.finish();
+  }
+  if (only != nullptr && strcmp(only, "preattached-map-identity") == 0)
+  {
+    CompiledProgramFixture attachedCollidingMapFixture;
+    CompiledProgramFixture reopenedCollidingMapFixture;
+    if (compileTruncatedMapFixtureProgram(attachedCollidingMapFixture, 4096) == false
+        || compileTruncatedMapFixtureProgram(reopenedCollidingMapFixture, 4) == false)
+    {
+      context.skip("clang with the BPF backend is unavailable for colliding-map reopen coverage");
+      return context.finish();
+    }
+    testPreattachedMapReopenDisambiguatesCollidingNames(context, attachedCollidingMapFixture, reopenedCollidingMapFixture);
+    return context.finish();
+  }
+
   testLoadAndCleanup(context, fixture);
   testLoopbackXDPAttach(context, fixture);
 
@@ -743,14 +1396,18 @@ int main()
     return context.finish();
   }
   testTCXLinkAttach(context, tcxFixture);
+  testTCXRetentionIdentity(context, tcxFixture);
 
-  CompiledProgramFixture truncatedMapFixture;
-  if (compileTruncatedMapFixtureProgram(truncatedMapFixture) == false)
+  CompiledProgramFixture attachedCollidingMapFixture;
+  CompiledProgramFixture reopenedCollidingMapFixture;
+  if (compileTruncatedMapFixtureProgram(attachedCollidingMapFixture, 4096) == false
+      || compileTruncatedMapFixtureProgram(reopenedCollidingMapFixture, 4) == false)
   {
-    context.skip("clang with the BPF backend is unavailable for truncated-map reopen coverage");
+    context.skip("clang with the BPF backend is unavailable for colliding-map reopen coverage");
     return context.finish();
   }
 
-  testPreattachedMapReopenDisambiguatesTruncatedNames(context, truncatedMapFixture);
+  testPreattachedMapReopenDisambiguatesCollidingNames(context, attachedCollidingMapFixture, reopenedCollidingMapFixture);
+  testPreattachedMapLoggingIsReleaseGated(context, fixture);
   return context.finish();
 }

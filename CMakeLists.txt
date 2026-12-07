@@ -3,10 +3,49 @@
 
 cmake_minimum_required(VERSION 3.21)
 
-project(basics VERSION 0.4.6 LANGUAGES CXX)
+project(basics LANGUAGES CXX)
+set(BASICS_RELEASE_IDENTITY "0.4.14-rc.5")
+set(PROJECT_VERSION "${BASICS_RELEASE_IDENTITY}")
+set(basics_VERSION "${BASICS_RELEASE_IDENTITY}")
 
 include(CTest)
+
+if (NOT DEFINED DEPOS_ROOT OR "${DEPOS_ROOT}" STREQUAL "")
+  if (DEFINED ENV{DEPOS_ROOT} AND NOT "$ENV{DEPOS_ROOT}" STREQUAL "")
+    set(
+      DEPOS_ROOT
+      "$ENV{DEPOS_ROOT}"
+      CACHE PATH
+      "Basics Depos root inherited from ENV{DEPOS_ROOT}"
+    )
+  else()
+    set(
+      DEPOS_ROOT
+      "${CMAKE_BINARY_DIR}/depos-root"
+      CACHE PATH
+      "Basics build-local Depos root"
+    )
+  endif()
+endif()
+if (NOT DEFINED DEPOS_BOOTSTRAP_DIR OR "${DEPOS_BOOTSTRAP_DIR}" STREQUAL "")
+  set(
+    DEPOS_BOOTSTRAP_DIR
+    "${CMAKE_BINARY_DIR}/depos-bootstrap"
+    CACHE PATH
+    "Basics build-local Depos bootstrap directory"
+  )
+endif()
+
 include("${CMAKE_CURRENT_SOURCE_DIR}/.depos.cmake")
+
+option(
+  BASICS_VALIDATE_DEPOS_STATE_PATHS_ONLY
+  "Configure only far enough to validate Basics' Depos state-path defaults"
+  OFF
+)
+if (BASICS_VALIDATE_DEPOS_STATE_PATHS_ONLY)
+  return()
+endif()
 
 set(BASICS_MIMALLOC_MODE "" CACHE STRING "Explicit mimalloc mode for basics: NONE, OBJECT, STATIC, or SHARED")
 set_property(CACHE BASICS_MIMALLOC_MODE PROPERTY STRINGS NONE OBJECT STATIC SHARED)
@@ -15,6 +54,8 @@ set_property(CACHE BASICS_DEPENDENCY_LINK_MODE PROPERTY STRINGS STATIC SHARED)
 set(BASICS_SANITIZER_MODE "NONE" CACHE STRING "Optional sanitizer mode for basics test targets: NONE or ASAN_UBSAN")
 set_property(CACHE BASICS_SANITIZER_MODE PROPERTY STRINGS NONE ASAN_UBSAN)
 option(BASICS_ENABLE_TIDESDB "Include the optional TidesDB wrapper and dependency in the generated basics package surface" OFF)
+option(BASICS_VALIDATE_DEPOFILE_VERSIONS_ONLY "Validate Basics DepoFile version contracts without resolving dependencies" OFF)
+set(BASICS_VERSION_CONTRACT_EXTRA_DEPOFILE "" CACHE FILEPATH "Optional additional DepoFile checked by the Basics version-contract validator")
 
 file(GLOB _basics_dependency_depofiles CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/depofiles/*.DepoFile")
 list(SORT _basics_dependency_depofiles)
@@ -55,7 +96,7 @@ function(_basics_prepare_self_depofile out_var)
   if (BASICS_ENABLE_TIDESDB)
     set(_basics_tidesdb_variant_suffix "on")
     set(BASICS_SELF_TIDESDB_ENABLED "ON")
-    set(BASICS_SELF_TIDESDB_DEPENDS "DEPENDS tidesdb VERSION 9.3.5")
+    set(BASICS_SELF_TIDESDB_DEPENDS "DEPENDS tidesdb VERSION 10.2.1.20261102.2")
     set(BASICS_SELF_TIDESDB_LINK " tidesdb::tidesdb")
   else()
     set(_basics_tidesdb_variant_suffix "off")
@@ -148,7 +189,10 @@ function(_basics_prepare_self_depofile out_var)
 endfunction()
 
 function(_basics_validate_depofile_versions)
-  set(_basics_version_regex "^[0-9]+(\\.[0-9]+)+$")
+  # Depos releases use normal numeric tiers. Basics source-release candidates
+  # additionally use the unambiguous <tiers>-rc.<positive-integer> grammar.
+  # Do not admit generic labels: version order must remain machine-readable.
+  set(_basics_version_regex "^([0-9]+(\\.[0-9]+)+|[0-9]+(\\.[0-9]+)+-rc\\.[1-9][0-9]*)$")
 
   foreach(_basics_depofile IN LISTS ARGN)
     file(STRINGS "${_basics_depofile}" _basics_depofile_lines)
@@ -173,6 +217,15 @@ _basics_prepare_self_depofile(_basics_self_depofile)
 string(TOUPPER "${BASICS_MIMALLOC_MODE}" _basics_selected_mimalloc_mode)
 
 _basics_validate_depofile_versions(${_basics_dependency_depofiles} "${_basics_self_depofile}")
+if (NOT "${BASICS_VERSION_CONTRACT_EXTRA_DEPOFILE}" STREQUAL "")
+  if (NOT EXISTS "${BASICS_VERSION_CONTRACT_EXTRA_DEPOFILE}")
+    message(FATAL_ERROR "BASICS_VERSION_CONTRACT_EXTRA_DEPOFILE does not exist: ${BASICS_VERSION_CONTRACT_EXTRA_DEPOFILE}")
+  endif()
+  _basics_validate_depofile_versions("${BASICS_VERSION_CONTRACT_EXTRA_DEPOFILE}")
+endif()
+if (BASICS_VALIDATE_DEPOFILE_VERSIONS_ONLY)
+  return()
+endif()
 depos_depend("${_basics_self_depofile}")
 
 function(_basics_configure_dev_compile_target target optimization_flag)
@@ -280,6 +333,11 @@ _basics_add_test_executable(basics_containers_tests tests/containers_tests.cpp)
 _basics_add_test_executable(basics_ebpf_program_tests tests/ebpf_program_tests.cpp)
 depos_link(basics_ebpf_program_tests__objects PRIVATE libbpf::libbpf)
 depos_link(basics_ebpf_program_tests PRIVATE libbpf::libbpf)
+target_link_options(basics_ebpf_program_tests PRIVATE
+  "-Wl,--wrap=open"
+  "-Wl,--wrap=write"
+  "-Wl,--wrap=close"
+)
 _basics_add_test_executable(basics_filesystem_tests tests/filesystem_tests.cpp)
 _basics_add_test_executable(basics_guardian_tests tests/guardian_tests.cpp)
 if (BASICS_ENABLE_TIDESDB)
@@ -355,6 +413,12 @@ add_test(
       -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/expect_compile_failure.cmake"
 )
 
+get_property(
+  _basics_resolved_depos_executable
+  GLOBAL
+  PROPERTY DEPOS_RESOLVED_EXECUTABLE
+)
+
 add_test(
   NAME basics_downstream_package_consumer_smoke
   COMMAND
@@ -367,7 +431,7 @@ add_test(
       "-DCXX_COMPILER=${CMAKE_CXX_COMPILER}"
       "-DCMAKE_BUILD_TYPE_VALUE=${CMAKE_BUILD_TYPE}"
       "-DCMAKE_MAKE_PROGRAM_VALUE=${CMAKE_MAKE_PROGRAM}"
-      "-DDEPOS_EXECUTABLE_VALUE=${DEPOS_EXECUTABLE}"
+      "-DDEPOS_EXECUTABLE_VALUE=${_basics_resolved_depos_executable}"
       "-DDEPOS_ROOT_VALUE=${DEPOS_ROOT}"
       "-DDEPOS_BOOTSTRAP_DIR_VALUE=${DEPOS_BOOTSTRAP_DIR}"
       -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_downstream_consumer.cmake"
@@ -389,6 +453,48 @@ add_test(
       "-DBASICS_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
       "-DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/release-depofile-generator-contract"
       -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/assert_release_depofile_generator.cmake"
+)
+
+add_test(
+  NAME basics_source_release_producer_contract
+  COMMAND
+    "${CMAKE_COMMAND}"
+      "-DBASICS_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/assert_source_release_producer.cmake"
+)
+
+add_test(
+  NAME basics_depos_state_path_contract
+  COMMAND
+    "${CMAKE_COMMAND}"
+      "-DBASICS_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+      "-DBASICS_STATE_PATH_TEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/depos-state-path-contract"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/assert_depos_state_paths.cmake"
+)
+
+add_test(
+  NAME basics_depofile_version_contract
+  COMMAND
+    "${CMAKE_COMMAND}"
+      "-DBASICS_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+      "-DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/depofile-version-contract"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/assert_depofile_version_contract.cmake"
+)
+
+add_test(
+  NAME basics_depos_bootstrap_contract
+  COMMAND
+    "${CMAKE_COMMAND}"
+      "-DBASICS_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/assert_depos_bootstrap_contract.cmake"
+)
+
+add_test(
+  NAME basics_production_logging_contract
+  COMMAND
+    "${CMAKE_COMMAND}"
+      "-DBASICS_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/assert_production_logging_contract.cmake"
 )
 
 add_test(

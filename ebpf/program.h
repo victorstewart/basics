@@ -86,6 +86,9 @@ private:
 	bool progFDOwnedByObject = false;
 	bool loadedFromPreattached = false;
 	struct bpf_link *link = nullptr;
+	// A pre-existing TCX attachment is owned by its link, not this wrapper.
+	// Keep a borrowed FD only so explicit detach can address that exact link.
+	int borrowedTCXLinkFD = -1;
 	__u32 expectedPreattachedMapCount = 0;
 	std::vector<char> kernelLog;
 
@@ -210,9 +213,8 @@ private:
 		bool requestedIsPrefix = (requestedLen >= candidateLen && memcmp(requestedName, candidateName, candidateLen) == 0);
 		bool candidateIsPrefix = (candidateLen >= requestedLen && memcmp(candidateName, requestedName, requestedLen) == 0);
 
-		// Kernel-side BPF object names are capped to BPF_OBJ_NAME_LEN, so accept
-		// both exact and truncated-prefix matches when reopening a preattached
-		// program or map from its persisted kernel identity.
+		// Program lookup preserves the existing truncated-name behavior. Map
+		// identity is stricter below because one valid map name may prefix another.
 		return exactMatch || requestedIsPrefix || candidateIsPrefix;
 	}
 
@@ -236,32 +238,32 @@ private:
 		return nullptr;
 	}
 
+	static bool objectNameEquals(const char *requestedName, const char *candidateName)
+	{
+		if (requestedName == nullptr || candidateName == nullptr)
+		{
+			return false;
+		}
+
+		size_t requestedLen = strnlen(requestedName, BPF_OBJ_NAME_LEN);
+		size_t candidateLen = strnlen(candidateName, BPF_OBJ_NAME_LEN);
+		return requestedLen == candidateLen && memcmp(requestedName, candidateName, requestedLen) == 0;
+	}
+
 	static struct bpf_map *findMapByKernelName(struct bpf_object *object, const char *requestedName)
 	{
-		if (object == nullptr || requestedName == nullptr)
-		{
-			return nullptr;
-		}
-
-		if (struct bpf_map *match = bpf_object__find_map_by_name(object, requestedName))
-		{
-			return match;
-		}
-
-		struct bpf_map *candidate = nullptr;
-		bpf_object__for_each_map(candidate, object)
-		{
-			if (objectNameMatches(requestedName, bpf_map__name(candidate)))
-			{
-				return candidate;
-			}
-		}
-
-		return nullptr;
+		// Map names are constrained to the kernel limit before reaching this
+		// owner. A prefix can identify a different map (for example
+		// wh_egress versus wh_egress4), so reopening never treats it as an alias.
+		return (object == nullptr || requestedName == nullptr) ? nullptr : bpf_object__find_map_by_name(object, requestedName);
 	}
 
 	static void appendPreattachedTracef(const char *format, ...)
 	{
+		// Successful preattached-map resolution is high-frequency diagnostic
+		// progress. Keep filesystem I/O and formatting out of release routing
+		// paths; failure and verifier logging below remain available unchanged.
+#if BASICS_DEBUG
 		int fd = ::open("/switchboard.attach.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
 		if (fd < 0)
 		{
@@ -277,31 +279,24 @@ private:
 		(void)::write(fd, line, strlen(line));
 		(void)::write(fd, "\n", 1);
 		(void)::close(fd);
+#else
+		(void)format;
+#endif
 	}
 
-	static bool metadataMatchesRequestedMap(const PreattachedMapFD& preattachedMap, const struct bpf_map *requestedMap)
+	static bool schemaMatchesRequestedMap(const PreattachedMapFD& preattachedMap, const struct bpf_map *requestedMap)
 	{
 		if (requestedMap == nullptr)
 		{
 			return false;
 		}
 
+		// Allocation configuration can intentionally change while reopening a
+		// compatible map (for example development max_entries or NO_PREALLOC).
+		// Identity is exact kernel name plus type/key/value schema below.
 		if (preattachedMap.type != bpf_map__type(requestedMap)
 			|| preattachedMap.keySize != bpf_map__key_size(requestedMap)
-			|| preattachedMap.valueSize != bpf_map__value_size(requestedMap)
-			|| preattachedMap.maxEntries != bpf_map__max_entries(requestedMap)
-			|| preattachedMap.mapFlags != bpf_map__map_flags(requestedMap))
-		{
-			return false;
-		}
-
-		__u32 requestedBTFKeyTypeID = bpf_map__btf_key_type_id(requestedMap);
-		__u32 requestedBTFValueTypeID = bpf_map__btf_value_type_id(requestedMap);
-		if (requestedBTFKeyTypeID != 0 && preattachedMap.btfKeyTypeID != 0 && preattachedMap.btfKeyTypeID != requestedBTFKeyTypeID)
-		{
-			return false;
-		}
-		if (requestedBTFValueTypeID != 0 && preattachedMap.btfValueTypeID != 0 && preattachedMap.btfValueTypeID != requestedBTFValueTypeID)
+			|| preattachedMap.valueSize != bpf_map__value_size(requestedMap))
 		{
 			return false;
 		}
@@ -452,6 +447,101 @@ private:
 
 public:
 
+	struct TCXIdentity
+	{
+		__u32 programID = 0;
+		__u32 linkID = 0;
+		__u8 programTag[BPF_TAG_SIZE] = {};
+		int programFD = -1;
+		int linkFD = -1;
+	};
+
+	static void closeTCXIdentity(TCXIdentity& identity)
+	{
+		if (identity.linkFD >= 0)
+		{
+			::close(identity.linkFD);
+		}
+		if (identity.programFD >= 0)
+		{
+			::close(identity.programFD);
+		}
+		identity = {};
+	}
+
+	// Resolve one exact TCX attachment in the caller's current network namespace.
+	// link_ids and prog_ids are returned as parallel arrays by bpf_prog_query_opts.
+	static bool openTCXIdentity(int ifidx,
+	                            enum bpf_attach_type direction,
+	                            __u32 expectedProgramID,
+	                            TCXIdentity& identity)
+	{
+		closeTCXIdentity(identity);
+		if (ifidx <= 0
+			|| (direction != BPF_TCX_INGRESS && direction != BPF_TCX_EGRESS))
+		{
+			return false;
+		}
+
+		__u32 programIDs[1] = {};
+		__u32 linkIDs[1] = {};
+		struct bpf_prog_query_opts query = {};
+		query.sz = sizeof(query);
+		query.prog_ids = programIDs;
+		query.link_ids = linkIDs;
+		query.prog_cnt = 1;
+		if (bpf_prog_query_opts(ifidx, direction, &query) != 0
+			|| query.prog_cnt != 1
+			|| (expectedProgramID != 0 && programIDs[0] != expectedProgramID)
+			|| linkIDs[0] == 0)
+		{
+			return false;
+		}
+
+		const __u32 programID = programIDs[0];
+		int linkFD = bpf_link_get_fd_by_id(linkIDs[0]);
+		if (linkFD < 0)
+		{
+			return false;
+		}
+		struct bpf_link_info linkInfo = {};
+		__u32 linkInfoLength = sizeof(linkInfo);
+		if (bpf_link_get_info_by_fd(linkFD, &linkInfo, &linkInfoLength) != 0
+			|| linkInfo.id != linkIDs[0]
+			|| linkInfo.type != BPF_LINK_TYPE_TCX
+			|| linkInfo.prog_id != programID
+			|| linkInfo.tcx.ifindex != static_cast<__u32>(ifidx)
+			|| linkInfo.tcx.attach_type != static_cast<__u32>(direction))
+		{
+			::close(linkFD);
+			return false;
+		}
+
+		int programFD = bpf_prog_get_fd_by_id(programID);
+		if (programFD < 0)
+		{
+			::close(linkFD);
+			return false;
+		}
+		struct bpf_prog_info programInfo = {};
+		__u32 programInfoLength = sizeof(programInfo);
+		if (bpf_prog_get_info_by_fd(programFD, &programInfo, &programInfoLength) != 0
+			|| programInfo.id != programID
+			|| programInfo.type != BPF_PROG_TYPE_SCHED_CLS)
+		{
+			::close(programFD);
+			::close(linkFD);
+			return false;
+		}
+
+		identity.programID = programID;
+		identity.linkID = linkIDs[0];
+		memcpy(identity.programTag, programInfo.tag, sizeof(identity.programTag));
+		identity.programFD = programFD;
+		identity.linkFD = linkFD;
+		return true;
+	}
+
 	BPFProgram() = default;
 	BPFProgram(const BPFProgram&) = delete;
 	BPFProgram& operator=(const BPFProgram&) = delete;
@@ -543,14 +633,29 @@ public:
 	{
 		close();
 
-		prog_fd = bpf_prog_get_fd_by_id(prog_id);
-
-		if (prog_fd < 0) 
+		if (progtype == BPF_TCX_INGRESS || progtype == BPF_TCX_EGRESS)
 		{
-			basics_log("BPFProgram::loadPreattached bpf_prog_get_fd_by_id failed prog_id=%u errno=%d\n",
-				prog_id,
-				errno);
-			return false;
+			TCXIdentity identity = {};
+			if (openTCXIdentity(attachedIfidx, progtype, prog_id, identity) == false)
+			{
+				basics_log("BPFProgram::loadPreattached TCX identity failed prog_id=%u ifidx=%d attach_type=%d errno=%d\n",
+					prog_id, attachedIfidx, int(progtype), errno);
+				return false;
+			}
+			prog_fd = identity.programFD;
+			borrowedTCXLinkFD = identity.linkFD;
+			identity.programFD = -1;
+			identity.linkFD = -1;
+		}
+		else
+		{
+			prog_fd = bpf_prog_get_fd_by_id(prog_id);
+			if (prog_fd < 0)
+			{
+				basics_log("BPFProgram::loadPreattached bpf_prog_get_fd_by_id failed prog_id=%u errno=%d\n",
+					prog_id, errno);
+				return false;
+			}
 		}
 
 		struct bpf_prog_info prog_info = {};
@@ -779,17 +884,40 @@ public:
 
 	void detach(void)
 	{
-		if (link != nullptr)
+		if (borrowedTCXLinkFD >= 0)
 		{
-			int result = bpf_link__destroy(link);
+			int result = bpf_link_detach(borrowedTCXLinkFD);
 			if (result != 0)
 			{
-				basics_log("BPFProgram::detach link failed fd=%d ifidx=%d attach_type=%d result=%d errno=%d\n",
-					prog_fd,
+				basics_log("BPFProgram::detach borrowed TCX link failed fd=%d ifidx=%d attach_type=%d result=%d errno=%d\n",
+					borrowedTCXLinkFD, attachidx, int(attachtype), result, errno);
+			}
+			::close(borrowedTCXLinkFD);
+			borrowedTCXLinkFD = -1;
+			attachidx = -1;
+			return;
+		}
+
+		if (link != nullptr)
+		{
+			// `link` is assigned only by bpf_program__attach_tcx. libbpf's
+			// destroy callback closes its FD, but a bpffs pin retains that TCX
+			// attachment. Explicit NetDevice teardown must detach first.
+			int result = bpf_link__detach(link);
+			if (result != 0)
+			{
+				basics_log("BPFProgram::detach TCX link failed fd=%d ifidx=%d attach_type=%d result=%d errno=%d\n",
+					bpf_link__fd(link),
 					attachidx,
 					int(attachtype),
 					result,
 					errno);
+			}
+			int destroyResult = bpf_link__destroy(link);
+			if (destroyResult != 0)
+			{
+				basics_log("BPFProgram::detach TCX link release failed ifidx=%d attach_type=%d result=%d errno=%d\n",
+					attachidx, int(attachtype), destroyResult, errno);
 			}
 			link = nullptr;
 			attachidx = -1;
@@ -846,58 +974,28 @@ public:
 
 				if (requestedMap != nullptr)
 				{
-					const PreattachedMapFD *metadataMatch = nullptr;
-					uint32_t metadataMatchCount = 0;
-
+					const PreattachedMapFD *exactSchemaMatch = nullptr;
+					uint32_t exactSchemaMatchCount = 0;
 					for (const PreattachedMapFD& preattachedMap : preattachedMapFDs)
 					{
-						if (preattachedMap.fd < 0 || metadataMatchesRequestedMap(preattachedMap, requestedMap) == false)
+						if (preattachedMap.fd < 0
+							|| objectNameEquals(requestedName, preattachedMap.name) == false
+							|| schemaMatchesRequestedMap(preattachedMap, requestedMap) == false)
 						{
 							continue;
 						}
 
-						metadataMatch = &preattachedMap;
-						metadataMatchCount += 1;
+						exactSchemaMatch = &preattachedMap;
+						exactSchemaMatchCount += 1;
 					}
 
-					if (metadataMatchCount > 1)
+					if (exactSchemaMatchCount == 1)
 					{
-						metadataMatch = nullptr;
-						metadataMatchCount = 0;
-
-						for (const PreattachedMapFD& preattachedMap : preattachedMapFDs)
-						{
-							if (preattachedMap.fd < 0
-								|| metadataMatchesRequestedMap(preattachedMap, requestedMap) == false
-								|| objectNameMatches(requestedName, preattachedMap.name) == false)
-							{
-								continue;
-							}
-
-							metadataMatch = &preattachedMap;
-							metadataMatchCount += 1;
-						}
-					}
-
-					if (metadataMatchCount == 1 && metadataMatch != nullptr)
-					{
-						appendPreattachedTracef("BPFProgram openMap metadata match request=%s fd=%d name=%s",
+						appendPreattachedTracef("BPFProgram openMap exact schema match request=%s fd=%d name=%s",
 							requestedName,
-							metadataMatch->fd,
-							metadataMatch->name);
-						return metadataMatch->fd;
-					}
-				}
-
-				for (const PreattachedMapFD& preattachedMap : preattachedMapFDs)
-				{
-					if (preattachedMap.fd >= 0 && objectNameMatches(requestedName, preattachedMap.name))
-					{
-						appendPreattachedTracef("BPFProgram openMap name match request=%s fd=%d name=%s",
-							requestedName,
-							preattachedMap.fd,
-							preattachedMap.name);
-						return preattachedMap.fd;
+							exactSchemaMatch->fd,
+							exactSchemaMatch->name);
+						return exactSchemaMatch->fd;
 					}
 				}
 
@@ -1073,7 +1171,18 @@ public:
 
 	void close(void)
 	{
-		detach();
+		// Close a borrowed pre-existing TCX reference without changing the
+		// attachment. NetDevice::detachBPF is the explicit destructive owner.
+		if (borrowedTCXLinkFD >= 0)
+		{
+			::close(borrowedTCXLinkFD);
+			borrowedTCXLinkFD = -1;
+			attachidx = -1;
+		}
+		else
+		{
+			detach();
+		}
 		closePreattachedMapFDs();
 
 		if (obj != nullptr)

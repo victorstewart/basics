@@ -11,6 +11,8 @@
 #include <fcntl.h>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "databases/embedded/tidesdb.h"
@@ -54,11 +56,11 @@ public:
 #if defined(__linux__)
 static bool liveWalFlags(
     const char *dbPath,
-    std::string_view columnFamily,
     unsigned long long& flags)
 {
   std::string walPrefix(dbPath);
-  walPrefix.append("/").append(columnFamily).append("/wal_");
+  // TidesDB 10 stores the shared, numerically named WAL at the database root.
+  walPrefix.append("/");
 
   DIR *fds = opendir("/proc/self/fd");
   if (fds == nullptr)
@@ -85,7 +87,8 @@ static bool liveWalFlags(
       continue;
     }
     std::string_view targetPath(target.data(), size_t(targetLength));
-    if (targetPath.starts_with(walPrefix) == false || targetPath.ends_with(".log") == false)
+    if (targetPath.starts_with(walPrefix) == false || targetPath.ends_with(".log") == false ||
+        targetPath.substr(walPrefix.size()).find('/') != std::string_view::npos)
     {
       continue;
     }
@@ -116,6 +119,45 @@ static bool liveWalFlags(
   closedir(fds);
   return found;
 }
+
+static size_t directoryEntryCountWithSuffix(
+    const char *path,
+    std::string_view suffix)
+{
+  DIR *directory = opendir(path);
+  if (directory == nullptr)
+  {
+    return 0;
+  }
+
+  size_t count = 0;
+  while (dirent *entry = readdir(directory))
+  {
+    std::string_view name(entry->d_name);
+    if (name == "." || name == "..")
+    {
+      continue;
+    }
+
+    std::string entryPath(path);
+    entryPath.append("/");
+    entryPath.append(name);
+    struct stat status {};
+    if (lstat(entryPath.c_str(), &status) == 0 && S_ISDIR(status.st_mode))
+    {
+      count += directoryEntryCountWithSuffix(entryPath.c_str(), suffix);
+      continue;
+    }
+
+    if (name.ends_with(suffix))
+    {
+      ++count;
+    }
+  }
+
+  closedir(directory);
+  return count;
+}
 #endif
 
 } // namespace
@@ -139,23 +181,87 @@ int main()
     TidesDB db(String(tempDirectory.path()), TidesDB::Durability::inherit);
     EXPECT_TRUE(suite, db.write("existing"_ctv, "key"_ctv, "seed"_ctv, &failure));
     unsigned long long flags = 0;
-    EXPECT_TRUE(suite, liveWalFlags(tempDirectory.path(), "existing", flags));
+    EXPECT_TRUE(suite, liveWalFlags(tempDirectory.path(), flags));
     EXPECT_FALSE(suite, (flags & O_DSYNC) != 0);
   }
 
   {
     TidesDB db(String(tempDirectory.path()), TidesDB::Durability::full);
+    String value;
+    EXPECT_TRUE(suite, db.read("existing"_ctv, "key"_ctv, value, &failure));
+    EXPECT_TRUE(suite, value == "seed"_ctv);
     failure.clear();
     EXPECT_TRUE(suite, db.write("existing"_ctv, "key"_ctv, "promoted"_ctv, &failure));
     unsigned long long promotedFlags = 0;
-    EXPECT_TRUE(suite, liveWalFlags(tempDirectory.path(), "existing", promotedFlags));
+    EXPECT_TRUE(suite, liveWalFlags(tempDirectory.path(), promotedFlags));
     EXPECT_TRUE(suite, (promotedFlags & O_DSYNC) != 0);
 
     failure.clear();
     EXPECT_TRUE(suite, db.write("new-full"_ctv, "key"_ctv, "created"_ctv, &failure));
     unsigned long long createdFlags = 0;
-    EXPECT_TRUE(suite, liveWalFlags(tempDirectory.path(), "new-full", createdFlags));
+    EXPECT_TRUE(suite, liveWalFlags(tempDirectory.path(), createdFlags));
     EXPECT_TRUE(suite, (createdFlags & O_DSYNC) != 0);
+  }
+
+  {
+    TidesDB db(String(tempDirectory.path()), TidesDB::Durability::full);
+    String value;
+    EXPECT_TRUE(suite, db.read("existing"_ctv, "key"_ctv, value, &failure));
+    EXPECT_TRUE(suite, value == "promoted"_ctv);
+    EXPECT_TRUE(suite, db.read("new-full"_ctv, "key"_ctv, value, &failure));
+    EXPECT_TRUE(suite, value == "created"_ctv);
+    Vector<String> values;
+    EXPECT_TRUE(suite, db.listValues("new-full"_ctv, values, &failure));
+    EXPECT_TRUE(suite, values.size() == 1);
+    if (values.size() == 1)
+    {
+      EXPECT_TRUE(suite, values[0] == "created"_ctv);
+    }
+    EXPECT_TRUE(suite, db.remove("new-full"_ctv, "key"_ctv, &failure));
+  }
+  {
+    TidesDB db(String(tempDirectory.path()), TidesDB::Durability::full);
+    String value;
+    EXPECT_FALSE(suite, db.read("new-full"_ctv, "key"_ctv, value, &failure));
+    EXPECT_TRUE(suite, failure == "record not found"_ctv);
+    EXPECT_TRUE(suite, db.read("existing"_ctv, "key"_ctv, value, &failure));
+    EXPECT_TRUE(suite, value == "promoted"_ctv);
+  }
+
+  TempDirectory recoveredFlushDirectory;
+  EXPECT_TRUE(suite, recoveredFlushDirectory.valid());
+  if (recoveredFlushDirectory.valid())
+  {
+    pid_t child = fork();
+    EXPECT_TRUE(suite, child >= 0);
+    if (child == 0)
+    {
+      TidesDB db(
+          String(recoveredFlushDirectory.path()),
+          TidesDB::Durability::full);
+      String childFailure;
+      _exit(db.write("recovered"_ctv, "prior"_ctv, "before-reopen"_ctv, &childFailure) ? 0 : 1);
+    }
+    if (child > 0)
+    {
+      int status = 0;
+      EXPECT_TRUE(suite, waitpid(child, &status, 0) == child);
+      EXPECT_TRUE(suite, WIFEXITED(status));
+      EXPECT_TRUE(suite, WEXITSTATUS(status) == 0);
+      EXPECT_TRUE(suite, directoryEntryCountWithSuffix(recoveredFlushDirectory.path(), ".klog") == 0);
+
+      TidesDB db(
+          String(recoveredFlushDirectory.path()),
+          TidesDB::Durability::full,
+          64 * 1024);
+      EXPECT_TRUE(suite, db.write("recovered"_ctv, "next"_ctv, "after-reopen"_ctv, &failure));
+      EXPECT_TRUE(suite, directoryEntryCountWithSuffix(recoveredFlushDirectory.path(), ".klog") > 0);
+      String readback;
+      EXPECT_TRUE(suite, db.read("recovered"_ctv, "prior"_ctv, readback, &failure));
+      EXPECT_TRUE(suite, readback == "before-reopen"_ctv);
+      EXPECT_TRUE(suite, db.read("recovered"_ctv, "next"_ctv, readback, &failure));
+      EXPECT_TRUE(suite, readback == "after-reopen"_ctv);
+    }
   }
 
   return suite.finish("tidesdb durability tests");

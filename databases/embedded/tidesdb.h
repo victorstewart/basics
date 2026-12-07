@@ -30,7 +30,16 @@ private:
   tidesdb_t *db = nullptr;
   String dbPath;
   Durability durability = Durability::inherit;
+  uint64_t logicalWriteFlushByteBudget = 0;
+  uint64_t committedLogicalWriteBytes = 0;
+  bool flushBeforeNextMutation = false;
   bytell_hash_map<String, tidesdb_column_family_t *> columnFamilies;
+
+  static uint64_t saturatingAdd(uint64_t left, uint64_t right)
+  {
+    constexpr uint64_t maximum = ~uint64_t{0};
+    return maximum - left < right ? maximum : left + right;
+  }
 
   static void setFailure(String *failure, const char *message)
   {
@@ -150,39 +159,7 @@ private:
     }
 
     columnFamilies.clear();
-  }
-
-  static bool loadColumnFamilyConfig(
-      tidesdb_column_family_t *columnFamily,
-      tidesdb_column_family_config_t& config,
-      String *failure)
-  {
-    tidesdb_stats_t *stats = nullptr;
-    int rc = tidesdb_get_stats(columnFamily, &stats);
-    if (rc != TDB_SUCCESS)
-    {
-      if (stats != nullptr)
-      {
-        tidesdb_free_stats(stats);
-      }
-      String message;
-      message.snprintf<"tidesdb column family durability inspection failed: {} ({itoa})"_ctv>(String(describeError(rc)), rc);
-      setFailure(failure, message);
-      return false;
-    }
-    if (stats == nullptr || stats->config == nullptr)
-    {
-      if (stats != nullptr)
-      {
-        tidesdb_free_stats(stats);
-      }
-      setFailure(failure, "tidesdb column family durability inspection returned malformed stats");
-      return false;
-    }
-
-    config = *stats->config;
-    tidesdb_free_stats(stats);
-    return true;
+    flushBeforeNextMutation = logicalWriteFlushByteBudget != 0;
   }
 
   bool ensureOpen(String *failure = nullptr)
@@ -211,7 +188,8 @@ private:
     config.num_compaction_threads = 1;
     if (durability == Durability::full)
     {
-      config.unified_memtable_sync_mode = TDB_SYNC_FULL;
+      // TidesDB 10 shares one WAL across all column families.
+      config.memtable_sync_mode = TDB_SYNC_FULL;
     }
 
     int rc = tidesdb_open(&config, &db);
@@ -224,60 +202,37 @@ private:
       return false;
     }
 
+    flushBeforeNextMutation = logicalWriteFlushByteBudget != 0;
     return true;
   }
 
-  bool requireFullDurability(
-      const String& columnFamilyName,
-      tidesdb_column_family_t **columnFamily,
-      String *failure)
+  bool flushBeforeMutation(uint64_t logicalBytes, String *failure)
   {
-    tidesdb_column_family_config_t config = {};
-    if (loadColumnFamilyConfig(*columnFamily, config, failure) == false)
-    {
-      return false;
-    }
-    if (config.sync_mode == TDB_SYNC_FULL)
+    if (logicalWriteFlushByteBudget == 0)
     {
       return true;
     }
 
-    config.sync_mode = TDB_SYNC_FULL;
-    int rc = tidesdb_cf_update_runtime_config(*columnFamily, &config, 1);
-    if (rc != TDB_SUCCESS)
-    {
-      closeDatabase();
-      String message;
-      message.snprintf<"tidesdb column family durability update failed: {} ({itoa})"_ctv>(String(describeError(rc)), rc);
-      setFailure(failure, message);
-      return false;
-    }
-
-    closeDatabase();
     if (ensureOpen(failure) == false)
     {
       return false;
     }
 
-    String mutableColumnFamilyName(columnFamilyName.data(), columnFamilyName.size(), Copy::yes);
-    *columnFamily = tidesdb_get_column_family(db, mutableColumnFamilyName.c_str());
-    if (*columnFamily == nullptr)
+    if (flushBeforeNextMutation == false &&
+        saturatingAdd(committedLogicalWriteBytes, logicalBytes) <= logicalWriteFlushByteBudget)
     {
-      setFailure(failure, "tidesdb column family missing after durability reopen");
-      return false;
-    }
-    if (loadColumnFamilyConfig(*columnFamily, config, failure) == false)
-    {
-      return false;
-    }
-    if (config.sync_mode != TDB_SYNC_FULL)
-    {
-      closeDatabase();
-      setFailure(failure, "tidesdb column family durability promotion was not persisted");
-      return false;
+      return true;
     }
 
-    return true;
+    return flushMemtable(failure);
+  }
+
+  void noteCommittedMutation(uint64_t logicalBytes)
+  {
+    if (logicalWriteFlushByteBudget != 0)
+    {
+      committedLogicalWriteBytes = saturatingAdd(committedLogicalWriteBytes, logicalBytes);
+    }
   }
 
   bool ensureColumnFamily(const String& columnFamilyName, tidesdb_column_family_t **columnFamily, String *failure = nullptr)
@@ -304,10 +259,6 @@ private:
     if (resolved == nullptr)
     {
       tidesdb_column_family_config_t config = tidesdb_default_column_family_config();
-      if (durability == Durability::full)
-      {
-        config.sync_mode = TDB_SYNC_FULL;
-      }
       int rc = tidesdb_create_column_family(db, mutableColumnFamilyName.c_str(), &config);
       if (rc != TDB_SUCCESS && rc != TDB_ERR_EXISTS)
       {
@@ -326,12 +277,6 @@ private:
       return false;
     }
 
-    if (durability == Durability::full &&
-        requireFullDurability(columnFamilyName, &resolved, failure) == false)
-    {
-      return false;
-    }
-
     columnFamilies.insert_or_assign(columnFamilyName, resolved);
     *columnFamily = resolved;
     return true;
@@ -341,8 +286,10 @@ public:
 
   explicit TidesDB(
       const String& path = ""_ctv,
-      Durability requestedDurability = Durability::inherit)
-      : dbPath(path), durability(requestedDurability)
+      Durability requestedDurability = Durability::inherit,
+      uint64_t requestedLogicalWriteFlushByteBudget = 0)
+      : dbPath(path), durability(requestedDurability),
+        logicalWriteFlushByteBudget(requestedLogicalWriteFlushByteBudget)
   {
   }
 
@@ -380,8 +327,35 @@ public:
     closeDatabase();
   }
 
+  bool flushMemtable(String *failure = nullptr)
+  {
+    if (ensureOpen(failure) == false)
+    {
+      return false;
+    }
+
+    int rc = tidesdb_flush_memtable(db);
+    if (rc != TDB_SUCCESS)
+    {
+      String message;
+      message.snprintf<"tidesdb_flush_memtable failed: {} ({itoa})"_ctv>(String(describeError(rc)), rc);
+      setFailure(failure, message);
+      return false;
+    }
+
+    committedLogicalWriteBytes = 0;
+    flushBeforeNextMutation = false;
+    return true;
+  }
+
   bool write(const String& columnFamilyName, const String& key, const String& value, String *failure = nullptr)
   {
+    const uint64_t logicalBytes = saturatingAdd(key.size(), value.size());
+    if (flushBeforeMutation(logicalBytes, failure) == false)
+    {
+      return false;
+    }
+
     tidesdb_column_family_t *columnFamily = nullptr;
     if (ensureColumnFamily(columnFamilyName, &columnFamily, failure) == false)
     {
@@ -424,6 +398,7 @@ public:
       return false;
     }
 
+    noteCommittedMutation(logicalBytes);
     return true;
   }
 
@@ -482,6 +457,11 @@ public:
 
   bool remove(const String& columnFamilyName, const String& key, String *failure = nullptr)
   {
+    if (flushBeforeMutation(key.size(), failure) == false)
+    {
+      return false;
+    }
+
     tidesdb_column_family_t *columnFamily = nullptr;
     if (ensureColumnFamily(columnFamilyName, &columnFamily, failure) == false)
     {
@@ -529,6 +509,7 @@ public:
       return false;
     }
 
+    noteCommittedMutation(key.size());
     return true;
   }
 
