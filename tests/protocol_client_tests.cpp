@@ -1004,6 +1004,9 @@ public:
   String commandResponse = {};
   SSHCommandResult failingCommand = {};
   String failingCommandMessage = {};
+  bool signaledCommandFailureObserved = false;
+  SSHCommandResult signaledCommand = {};
+  String signaledCommandMessage = {};
 
   void finishScenario(void)
   {
@@ -1078,6 +1081,20 @@ public:
     if (failed)
     {
       failingCommandMessage.assign(lastFailure);
+    }
+
+    // A command killed by a signal sends exit-signal and no exit-status.
+    suspendIndex = nextSuspendIndex();
+    executeCommand("sh -c 'kill -KILL $$'"_ctv, signaledCommand, 15'000);
+    if (suspendIndex < nextSuspendIndex())
+    {
+      co_await suspendAtIndex(suspendIndex);
+    }
+
+    signaledCommandFailureObserved = failed;
+    if (failed)
+    {
+      signaledCommandMessage.assign(lastFailure);
     }
 
     suspendIndex = nextSuspendIndex();
@@ -1816,6 +1833,9 @@ static void testSSHClientLoopback(TestSuite& suite, bool& skipped)
   EXPECT_EQ(suite, client.failingCommand.exitStatus, 7);
   EXPECT_TRUE(suite, stringViewOf(client.failingCommand.stderrOutput).find("boom") != std::string_view::npos);
   EXPECT_TRUE(suite, stringViewOf(client.failingCommandMessage).find("boom") != std::string_view::npos);
+  EXPECT_TRUE(suite, client.signaledCommandFailureObserved);
+  EXPECT_STRING_EQ(suite, client.signaledCommand.exitSignal, "KILL"_ctv);
+  EXPECT_TRUE(suite, stringViewOf(client.signaledCommandMessage).find("signal KILL") != std::string_view::npos);
 }
 
 static void testSSHClientRejectsMismatchedHostKey(TestSuite& suite, bool& skipped)

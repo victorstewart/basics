@@ -189,12 +189,16 @@ class SSHCommandResult {
 public:
 
   int exitStatus = 0;
+  // Signal name without "SIG" when the remote command was killed by a signal
+  // (RFC 4254 exit-signal); exitStatus stays 0 in that case.
+  String exitSignal = {};
   String stdoutOutput = {};
   String stderrOutput = {};
 
   void clear(void)
   {
     exitStatus = 0;
+    exitSignal.clear();
     stdoutOutput.clear();
     stderrOutput.clear();
   }
@@ -650,7 +654,7 @@ private:
     }
   }
 
-  void closeChannelGracefully(LIBSSH2_CHANNEL *& channel, int64_t deadlineMs, int *exitStatus = nullptr)
+  void closeChannelGracefully(LIBSSH2_CHANNEL *& channel, int64_t deadlineMs, int *exitStatus = nullptr, String *exitSignal = nullptr)
   {
     if (channel == nullptr)
     {
@@ -736,6 +740,18 @@ private:
     if (exitStatus != nullptr)
     {
       *exitStatus = libssh2_channel_get_exit_status(channel);
+    }
+
+    if (exitSignal != nullptr)
+    {
+      char *signalName = nullptr;
+      size_t signalNameLength = 0;
+      if (libssh2_channel_get_exit_signal(channel, &signalName, &signalNameLength, nullptr, nullptr, nullptr, nullptr) == 0 &&
+          signalName != nullptr)
+      {
+        exitSignal->assign(reinterpret_cast<const uint8_t *>(signalName), signalNameLength);
+        libssh2_free(session, signalName);
+      }
     }
 
     libssh2_channel_free(channel);
@@ -1733,7 +1749,7 @@ private:
     if (channel != nullptr)
     {
       uint32_t suspendIndex = nextSuspendIndex();
-      closeChannelGracefully(channel, deadlineMs, &result.exitStatus);
+      closeChannelGracefully(channel, deadlineMs, &result.exitStatus, &result.exitSignal);
       if (suspendIndex < nextSuspendIndex())
       {
         co_await suspendAtIndex(suspendIndex);
@@ -1745,7 +1761,12 @@ private:
       co_return;
     }
 
-    if (result.exitStatus != 0)
+    if (result.exitSignal.size() > 0)
+    {
+      failed = true;
+      lastFailure.snprintf<"remote command killed by signal {}"_ctv>(result.exitSignal);
+    }
+    else if (result.exitStatus != 0)
     {
       failed = true;
       if (result.stderrOutput.size() > 0)
