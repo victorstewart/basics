@@ -2100,6 +2100,31 @@ public:
     return ring.ring_fd;
   }
 
+  // Caps the kernel io-wq worker pool that serves this thread's ring. Each
+  // worker is a thread in the caller's cgroup and counts against pids.max, and
+  // the uncapped pool grows to min(SQ entries, 4 x CPUs) bounded workers plus
+  // RLIMIT_NPROC unbounded ones. Call it on every ring thread, after
+  // createRing and before submitting I/O, so a container can size pids.max
+  // from these counts. Both counts must be at least 1; the kernel treats 0 as
+  // "leave unchanged". Abort on failure, because an uncapped pool can exhaust
+  // the container's pids budget at run time.
+  static void limitIOWorkers(unsigned bounded, unsigned unbounded)
+  {
+    if (bounded == 0 || unbounded == 0)
+    {
+      dprintf(STDERR_FILENO, "Ring::limitIOWorkers rejected bounded=%u unbounded=%u\n", bounded, unbounded);
+      std::abort();
+    }
+
+    unsigned limits[2] = {bounded, unbounded};
+    int result = io_uring_register_iowq_max_workers(&ring, limits);
+    if (result < 0)
+    {
+      dprintf(STDERR_FILENO, "Ring::limitIOWorkers failed result=%d bounded=%u unbounded=%u\n", result, bounded, unbounded);
+      std::abort();
+    }
+  }
+
   static void submitPending(void)
   {
     (void)io_uring_submit(&ring);
