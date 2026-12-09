@@ -10,6 +10,7 @@
 #include <sys/wait.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <time.h>
 #include <array>
 #include <cstdlib>
 
@@ -2458,6 +2459,49 @@ public:
     relinquishBufferToRing(tracking.bgid, bufferRing.bufferAtIndex(bufferIndex));
   }
 
+  // Linux bug workaround. In Linux 7.3, io_region_allocate_pages() (which
+  // allocates the SQ/CQ ring region) first tries one high-order compound
+  // allocation. When fragmentation defeats it, the non-compound fallback calls
+  // alloc_pages_bulk_node() with GFP_KERNEL_ACCOUNT. Under memcg accounting
+  // the bulk allocator fills only one page, so any multi-page ring setup
+  // returns -ENOMEM even when the cgroup has ample room. Upstream fixed it in
+  // 68477e4c562e ("io_uring/memmap: fix non-compound alloc fallback with memcg
+  // accounting"), first in 7.4, with no stable backport. Fragmentation
+  // is transient, so retry -ENOMEM a bounded number of times; every other
+  // result returns at once. Remove this retry once every host runs 7.4 or
+  // later.
+  static constexpr uint32_t ringInitENOMEMRetryDelaysMs[] = {1, 2, 4, 8, 16};
+
+  template <typename Init, typename Pause>
+  static int initRingRetryingENOMEM(struct io_uring *target, struct io_uring_params *params, Init&& init, Pause&& pause)
+  {
+    const struct io_uring_params requested = *params;
+    int result = init(target, params);
+    for (uint32_t attempt = 0; result == -ENOMEM && attempt < std::size(ringInitENOMEMRetryDelaysMs); attempt++)
+    {
+      const uint32_t delayMs = ringInitENOMEMRetryDelaysMs[attempt];
+      dprintf(STDERR_FILENO, "Ring::createRing io_uring setup returned ENOMEM flags=0x%x cqe=%u; retry %u of %zu after %u ms\n",
+              requested.flags, requested.cq_entries, attempt + 1, std::size(ringInitENOMEMRetryDelaysMs), delayMs);
+      pause(delayMs);
+      memset(target, 0, sizeof(*target));
+      *params = requested;
+      result = init(target, params);
+    }
+    return result;
+  }
+
+  static int initRingRetryingENOMEM(uint32_t sqeCount, struct io_uring *target, struct io_uring_params *params)
+  {
+    return initRingRetryingENOMEM(target, params,
+        [sqeCount](struct io_uring *ringToInit, struct io_uring_params *paramsToUse) -> int {
+          return io_uring_queue_init_params(sqeCount, ringToInit, paramsToUse);
+        },
+        [](uint32_t delayMs) -> void {
+          struct timespec delay = {.tv_sec = 0, .tv_nsec = long(delayMs) * 1'000'000L};
+          while (nanosleep(&delay, &delay) != 0 && errno == EINTR) {}
+        });
+  }
+
   // max SQE depth is 32,768				(1 << 15)
   // max CQE depth is 65,536				(1 << 16)
   // max fixed files is 1,048,576 		(1 << 20)
@@ -2577,7 +2621,7 @@ public:
       params.sq_thread_idle = 7000; // how long it should busy poll for
     }
 
-    int initResult = io_uring_queue_init_params(sqeCount, &ring, &params);
+    int initResult = initRingRetryingENOMEM(sqeCount, &ring, &params);
     if (initResult < 0 && sqpollCore > -1 && requireSQPoll == false)
     {
       // Some kernels/configurations reject SQPOLL with this ring config.
@@ -2588,7 +2632,7 @@ public:
       params.sq_thread_idle = 0;
 
       memset(&ring, 0, sizeof(ring));
-      initResult = io_uring_queue_init_params(sqeCount, &ring, &params);
+      initResult = initRingRetryingENOMEM(sqeCount, &ring, &params);
     }
 
     if (initResult < 0)

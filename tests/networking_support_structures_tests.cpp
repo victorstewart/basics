@@ -1143,6 +1143,53 @@ static void testMissingMsghdrCompletionIsIgnored(TestSuite& suite)
   EXPECT_TRUE(suite, Ring::shouldIgnoreMissingMsghdrCompletion(package));
 }
 
+static void testRingInitRetriesENOMEMWithBoundedBackoff(TestSuite& suite)
+{
+  struct io_uring target = {};
+  struct io_uring_params params = {};
+  params.flags = IORING_SETUP_CQSIZE;
+  params.cq_entries = 32768;
+
+  // Two -ENOMEM results, then success: the third attempt runs with the
+  // caller's original params, after 1 ms and 2 ms pauses.
+  uint32_t calls = 0;
+  uint32_t paramsIntact = 0;
+  std::vector<uint32_t> pauses;
+  int result = Ring::initRingRetryingENOMEM(&target, &params,
+      [&](struct io_uring *, struct io_uring_params *attempted) -> int {
+        calls += 1;
+        if (attempted->flags == IORING_SETUP_CQSIZE && attempted->cq_entries == 32768) paramsIntact += 1;
+        attempted->flags = 0xdead; // the kernel may rewrite params on a failed setup
+        return calls <= 2 ? -ENOMEM : 0;
+      },
+      [&](uint32_t delayMs) -> void { pauses.push_back(delayMs); });
+  EXPECT_EQ(suite, result, 0);
+  EXPECT_EQ(suite, calls, 3u);
+  EXPECT_EQ(suite, paramsIntact, 3u);
+  EXPECT_TRUE(suite, pauses == (std::vector<uint32_t>{1, 2}));
+
+  // -ENOMEM every time: five retries at 1/2/4/8/16 ms, then the caller sees -ENOMEM.
+  calls = 0;
+  pauses.clear();
+  params.flags = IORING_SETUP_CQSIZE;
+  result = Ring::initRingRetryingENOMEM(&target, &params,
+      [&](struct io_uring *, struct io_uring_params *) -> int { calls += 1; return -ENOMEM; },
+      [&](uint32_t delayMs) -> void { pauses.push_back(delayMs); });
+  EXPECT_EQ(suite, result, -ENOMEM);
+  EXPECT_EQ(suite, calls, 6u);
+  EXPECT_TRUE(suite, pauses == (std::vector<uint32_t>{1, 2, 4, 8, 16}));
+
+  // Any other failure returns at once without a retry.
+  calls = 0;
+  pauses.clear();
+  result = Ring::initRingRetryingENOMEM(&target, &params,
+      [&](struct io_uring *, struct io_uring_params *) -> int { calls += 1; return -EINVAL; },
+      [&](uint32_t delayMs) -> void { pauses.push_back(delayMs); });
+  EXPECT_EQ(suite, result, -EINVAL);
+  EXPECT_EQ(suite, calls, 1u);
+  EXPECT_TRUE(suite, pauses.empty());
+}
+
 static void testKeepaliveTimeoutClampsTcpUserTimeoutFloor(TestSuite& suite)
 {
   TCPSocket socket;
@@ -1312,6 +1359,7 @@ int main()
   testTrackedCloseCompletionIgnoresRetiredDuplicate(suite);
   testTrackedLinkTimeoutIgnoresRetiredDuplicate(suite);
   testMissingMsghdrCompletionIsIgnored(suite);
+  testRingInitRetriesENOMEMWithBoundedBackoff(suite);
   testKeepaliveTimeoutClampsTcpUserTimeoutFloor(suite);
   testFreshProcessFdAliasDoesNotUninstallOccupiedReservedSlot(suite);
   testQueueRecvGrowsFullBufferBeforeArming(suite);
