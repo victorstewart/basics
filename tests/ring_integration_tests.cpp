@@ -2402,27 +2402,46 @@ static void testRingMessageSenderErrorReportsInvalidTarget(TestSuite& suite)
     dup2(stderrPipe[1], STDERR_FILENO);
     close(stderrPipe[1]);
 
-    bool messageDestroyed = false;
+    unsigned invalidDestroyed = 0, rejectedDestroyed = 0, receivedDestroyed = 0;
     struct TrackedString final : String {
-      bool *destroyed;
+      unsigned& destroyed;
 
-      explicit TrackedString(bool *destroyed_) : destroyed(destroyed_)
+      explicit TrackedString(unsigned& destroyed_) : destroyed(destroyed_)
       {
       }
 
       ~TrackedString() override
       {
-        *destroyed = true;
+        ++destroyed;
       }
     };
 
     struct MsgRingSenderErrorInterface : RingInterface {
       TimeoutPacket deadline;
       bool timeoutFired = false;
+      unsigned invalidFailed = 0, rejectedFailed = 0, received = 0;
+      bool unexpected = false;
 
       MsgRingSenderErrorInterface()
       {
         deadline.setTimeoutMs(50);
+      }
+
+      void ringMessageSendFailureHandler(int result, const String& container) override
+      {
+        const auto* message = reinterpret_cast<const Message*>(container.data());
+        if (result != -EBADF || message->size != container.size()) unexpected = true;
+        if (message->topic == 7) ++rejectedFailed;
+        else if (message->topic == 8) ++invalidFailed;
+        else unexpected = true;
+      }
+
+      void ringMessageHandler(int ringFD, String *container) override
+      {
+        const auto* message = reinterpret_cast<const Message*>(container->data());
+        if (ringFD != Ring::getRingFD() || message->topic != 9) unexpected = true;
+        ++received;
+        delete container;
       }
 
       void timeoutHandler(TimeoutPacket *packet, int result) override
@@ -2446,15 +2465,23 @@ static void testRingMessageSenderErrorReportsInvalidTarget(TestSuite& suite)
 
     Ring::createRing(32, 32, 8, 2, -1, -1, 8);
 
-    String *message = new TrackedString(&messageDestroyed);
-    Message::construct(*message, uint16_t(7), uint64_t(11));
+    String *rejected = new TrackedString(rejectedDestroyed);
+    String *invalid = new TrackedString(invalidDestroyed);
+    String *sent = new TrackedString(receivedDestroyed);
+    Message::construct(*rejected, uint16_t(7), uint64_t(11));
+    Message::construct(*invalid, uint16_t(8), uint64_t(12));
+    Message::construct(*sent, uint16_t(9), uint64_t(13));
 
     Ring::queueTimeout(&interfacer.deadline);
-    Ring::queueRingMessageToRingFD(123456, message);
+    Ring::queueRingMessageToRingFD(123456, rejected);
+    Ring::queueRingMessageToRingFD(-1, invalid);
+    Ring::queueRingMessageToRingFD(Ring::getRingFD(), sent);
     Ring::start();
     Ring::shutdownForExec();
 
-    _exit(interfacer.timeoutFired && messageDestroyed ? 0 : 2);
+    _exit(interfacer.timeoutFired && !interfacer.unexpected &&
+          interfacer.invalidFailed == 1 && interfacer.rejectedFailed == 1 && interfacer.received == 1 &&
+          invalidDestroyed == 1 && rejectedDestroyed == 1 && receivedDestroyed == 1 ? 0 : 2);
   }
 
   close(stderrPipe[1]);

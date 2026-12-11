@@ -1877,7 +1877,7 @@ public:
   {
     if (ringFD < 0)
     {
-      delete container;
+      failRingMessageSend(-EBADF, container);
       return;
     }
 
@@ -1920,6 +1920,12 @@ public:
   }
 
 private:
+
+  static void failRingMessageSend(int result, String *container)
+  {
+    if (container && interfacer) interfacer->ringMessageSendFailureHandler(result, *container);
+    delete container;
+  }
 
   static thread_local inline struct signalfd_siginfo sigInfo; // we don't actually read it so overwrite who cares
   static thread_local inline struct io_uring ring;
@@ -2941,7 +2947,7 @@ public:
                   unsigned(message ? message->topic : 0),
                   unsigned(message ? message->size : 0),
                   object);
-                delete static_cast<String *>(object);
+                failRingMessageSend(result, static_cast<String *>(object));
                 break;
               }
 
