@@ -32,8 +32,9 @@ public:
 
   virtual void ringMessageHandler(int ringFD, String *container) {}
 
-  // A failed send is reported once on the sender. Ring owns the message;
-  // the borrow is valid only during this call. No receiver will see it.
+  // A failed send is reported once on the sender, from its completion loop
+  // and never inside the queueing call. Ring owns the message; the borrow
+  // is valid only during this call. No receiver will see it.
   virtual void ringMessageSendFailureHandler(int result, const String& container) {}
 
   virtual void connectHandler(void *socket, int result) {}

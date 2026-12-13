@@ -2475,11 +2475,12 @@ static void testRingMessageSenderErrorReportsInvalidTarget(TestSuite& suite)
     Ring::queueTimeout(&interfacer.deadline);
     Ring::queueRingMessageToRingFD(123456, rejected);
     Ring::queueRingMessageToRingFD(-1, invalid);
+    const bool reportedInline = interfacer.invalidFailed != 0 || invalidDestroyed != 0;
     Ring::queueRingMessageToRingFD(Ring::getRingFD(), sent);
     Ring::start();
     Ring::shutdownForExec();
 
-    _exit(interfacer.timeoutFired && !interfacer.unexpected &&
+    _exit(interfacer.timeoutFired && !interfacer.unexpected && !reportedInline &&
           interfacer.invalidFailed == 1 && interfacer.rejectedFailed == 1 && interfacer.received == 1 &&
           invalidDestroyed == 1 && rejectedDestroyed == 1 && receivedDestroyed == 1 ? 0 : 2);
   }

@@ -1875,11 +1875,9 @@ public:
 
   static void queueRingMessageToRingFD(int ringFD, String *container)
   {
-    if (ringFD < 0)
-    {
-      failRingMessageSend(-EBADF, container);
-      return;
-    }
+    // A missing target fails through the kernel like any other send. The
+    // owner hears of it from its completion loop, never inside this call,
+    // so a caller may queue while holding locks the owner's handler takes.
 
     // MSG_RING targets are io_uring fds, not normal data sockets. Routing them
     // through the fixed-file table broke cross-thread ring delivery in the
