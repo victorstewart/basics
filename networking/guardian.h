@@ -142,7 +142,7 @@ private:
 
   static void prepareCrashReport()
   {
-    if (crashReportFD >= 0)
+    if (crashReportFD >= 0 || crashReportPath.empty())
     {
       return;
     }
@@ -177,9 +177,8 @@ private:
     size_t reportSize = generateCrashReport(report, signo, info, ucontext);
 
     int fd = crashReportFD;
-    // The prepared file is useful inside a surviving rootfs, while stderr is
-    // the lifecycle owner's durable per-attempt channel. Always write both so
-    // a fast restart cannot truncate the only crash identity we have.
+    // Always preserve the lifecycle owner's stderr copy, even when a
+    // configured file will also survive the process.
     (void)write(STDERR_FILENO, report, reportSize);
     if (fd >= 0 && fd != STDERR_FILENO)
     {
@@ -191,7 +190,8 @@ private:
 
 public:
 
-  static inline String crashReportPath = String("/crashreport.txt");
+  // Set before the first boot to also report to a file owned by this process.
+  static inline String crashReportPath = {};
   static inline std::function<void(void)> shutdownSequence = [](void) -> void {
   };
 

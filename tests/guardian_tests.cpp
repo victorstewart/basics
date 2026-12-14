@@ -125,7 +125,7 @@ static void testFatalSignalExitsWithoutForkOrUnsafeShutdown(TestSuite& suite, in
       stderrReportSize == reportSize &&
           std::string_view(stderrReport, size_t(stderrReportSize)) == reportView);
 
-  Guardian::crashReportPath.assign("/crashreport.txt");
+  Guardian::crashReportPath.clear();
   unlink(reportPath);
 }
 
@@ -173,11 +173,11 @@ static void testRepeatedBootPreservesPreparedCrashReport(TestSuite& suite)
       std::string_view(report, reportSize > 0 ? size_t(reportSize) : 0)
           .starts_with(expectedPrefix));
 
-  Guardian::crashReportPath.assign("/crashreport.txt");
+  Guardian::crashReportPath.clear();
   unlink(reportPath);
 }
 
-static void testInvalidPathFallsBackToStandardError(TestSuite& suite)
+static void testStandardErrorReport(TestSuite& suite, bool invalidPath)
 {
   int stderrPipe[2] = {-1, -1};
   EXPECT_EQ(suite, pipe(stderrPipe), 0);
@@ -186,7 +186,7 @@ static void testInvalidPathFallsBackToStandardError(TestSuite& suite)
     return;
   }
 
-  Guardian::crashReportPath.assign("/not-a-real-directory/crashreport.txt");
+  if (invalidPath) Guardian::crashReportPath.assign("/not-a-real-directory/crashreport.txt");
   pid_t child = fork();
   EXPECT_TRUE(suite, child >= 0);
   if (child == 0)
@@ -217,8 +217,9 @@ static void testInvalidPathFallsBackToStandardError(TestSuite& suite)
   std::snprintf(expectedPrefix, sizeof(expectedPrefix), "Caught fatal signal %d code ", SIGABRT);
   EXPECT_TRUE(suite, outputSize > 0);
   EXPECT_TRUE(suite, outputView.find(expectedPrefix) != std::string_view::npos);
+  EXPECT_EQ(suite, outputView.starts_with("Guardian could not prepare crash report"), invalidPath);
 
-  Guardian::crashReportPath.assign("/crashreport.txt");
+  Guardian::crashReportPath.clear();
 }
 
 static void testBootRestoresWaitableSigchld(TestSuite& suite)
@@ -324,7 +325,7 @@ static void testConcurrentBootPreparesOneCrashReport(TestSuite& suite)
       std::string_view(report, reportSize > 0 ? size_t(reportSize) : 0)
           .starts_with(expectedPrefix));
 
-  Guardian::crashReportPath.assign("/crashreport.txt");
+  Guardian::crashReportPath.clear();
   unlink(reportPath);
 }
 
@@ -333,11 +334,14 @@ static void testConcurrentBootPreparesOneCrashReport(TestSuite& suite)
 int main()
 {
   TestSuite suite;
+  EXPECT_TRUE(suite, Guardian::crashReportPath.empty());
+  if (!Guardian::crashReportPath.empty()) return suite.finish("guardian tests");
+  testStandardErrorReport(suite, false);
   testFatalSignalExitsWithoutForkOrUnsafeShutdown(suite, SIGSEGV);
   testFatalSignalExitsWithoutForkOrUnsafeShutdown(suite, SIGTRAP);
   testFatalSignalExitsWithoutForkOrUnsafeShutdown(suite, SIGABRT);
   testRepeatedBootPreservesPreparedCrashReport(suite);
-  testInvalidPathFallsBackToStandardError(suite);
+  testStandardErrorReport(suite, true);
   testBootRestoresWaitableSigchld(suite);
   testConcurrentBootPreparesOneCrashReport(suite);
   return suite.finish("guardian tests");
