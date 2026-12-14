@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include <time.h>
 #include <array>
+#include <memory>
 #include <cstdlib>
 
 #include "networking/ring.interfaces.h"
@@ -83,7 +84,8 @@ public:
     waitid,
     writeFile,
     fsyncFile,
-    rawFDPoll
+    rawFDPoll,
+    timeoutUpdate
   };
 
   using RawPollTicket = uint64_t;
@@ -118,6 +120,7 @@ public:
       case Operation::writeFile: return "writeFile";
       case Operation::fsyncFile: return "fsyncFile";
       case Operation::rawFDPoll: return "rawFDPoll";
+      case Operation::timeoutUpdate: return "timeoutUpdate";
     }
     return "unknown";
   }
@@ -205,6 +208,9 @@ private:
 
     TimeoutPacket *packet = nullptr;
     Operation operation = Operation::timeout;
+    // The kernel can still be reading the SQE after the packet is reused.
+    // Keep the duration stable across tracking-table growth until its CQE.
+    std::unique_ptr<__kernel_timespec> duration;
   };
 
   struct RawPollTracking {
@@ -381,7 +387,7 @@ private:
     sqe->user_data = getUserDataFor(op, object, tag);
   }
 
-  static uint64_t issueTimeoutTracking(TimeoutPacket *packet, Operation operation)
+  static uint64_t issueTimeoutTracking(TimeoutPacket *packet, Operation operation, __kernel_timespec *&duration)
   {
     uint64_t userData = 0;
     do
@@ -396,8 +402,20 @@ private:
     }
     while (timeoutTrackingByUserData.contains(userData));
 
-    timeoutTrackingByUserData.emplace(userData, TimeoutTracking {packet, operation});
-    activeTimeoutUserDataByPacket.insert_or_assign(packet, userData);
+    auto copy = std::make_unique<__kernel_timespec>(packet->timeout);
+    duration = copy.get();
+    const bool update = operation == Operation::timeoutUpdate;
+    timeoutTrackingByUserData.emplace(userData, TimeoutTracking {update ? nullptr : packet, operation, std::move(copy)});
+    if (!update)
+    {
+      auto [active, inserted] = activeTimeoutUserDataByPacket.emplace(packet, userData);
+      if (!inserted)
+      {
+        // No superseded ticket may keep the packet address after abandonment.
+        timeoutTrackingByUserData.find(active->second)->second.packet = nullptr;
+        active->second = userData;
+      }
+    }
     return userData;
   }
 
@@ -415,6 +433,11 @@ private:
     auto tracking = timeoutTrackingByUserData.find(userData);
     if (tracking == timeoutTrackingByUserData.end()) return false;
     packet = tracking->second.packet;
+    if (!packet)
+    {
+      if (terminal) timeoutTrackingByUserData.erase(tracking);
+      return false;
+    }
     auto active = activeTimeoutUserDataByPacket.find(packet);
     const bool current = active != activeTimeoutUserDataByPacket.end() && active->second == userData;
     if (terminal)
@@ -1059,24 +1082,50 @@ public:
   static void queueTimeout(TimeoutPacket *payload)
   {
     struct io_uring_sqe *sqe = getSQESafe();
-    io_uring_prep_timeout(sqe, (struct __kernel_timespec *)payload, 0, IORING_TIMEOUT_BOOTTIME);
-    sqe->user_data = issueTimeoutTracking(payload, Operation::timeout);
+    __kernel_timespec *duration;
+    const uint64_t ticket = issueTimeoutTracking(payload, Operation::timeout, duration);
+    io_uring_prep_timeout(sqe, duration, 0, IORING_TIMEOUT_BOOTTIME);
+    sqe->user_data = ticket;
   }
 
   static void queueTimeoutMultishot(TimeoutPacket *payload)
   {
     struct io_uring_sqe *sqe = getSQESafe();
-    io_uring_prep_timeout(sqe, (struct __kernel_timespec *)payload, 0, IORING_TIMEOUT_BOOTTIME | IORING_TIMEOUT_MULTISHOT);
-    sqe->user_data = issueTimeoutTracking(payload, Operation::timeoutMultishot);
+    __kernel_timespec *duration;
+    const uint64_t ticket = issueTimeoutTracking(payload, Operation::timeoutMultishot, duration);
+    io_uring_prep_timeout(sqe, duration, 0, IORING_TIMEOUT_BOOTTIME | IORING_TIMEOUT_MULTISHOT);
+    sqe->user_data = ticket;
   }
 
   static void queueUpdateTimeout(TimeoutPacket *payload)
   {
     struct io_uring_sqe *sqe = getSQESafe();
     const uint64_t target = activeTimeoutUserData(payload, Operation::timeout);
-    if (target != 0) io_uring_prep_timeout_update(sqe, (struct __kernel_timespec *)payload, target, 0);
-    else io_uring_prep_nop(sqe);
-    setUserData(sqe, Operation::cancel, payload);
+    if (!target)
+    {
+      io_uring_prep_nop(sqe);
+      setUserData(sqe, Operation::cancel, nullptr);
+      return;
+    }
+    __kernel_timespec *duration;
+    const uint64_t ticket = issueTimeoutTracking(payload, Operation::timeoutUpdate, duration);
+    io_uring_prep_timeout_update(sqe, duration, target, 0);
+    sqe->user_data = ticket;
+  }
+
+  // On the owning Ring thread, detach before destruction or immediate reuse.
+  // Unlike ordinary cancellation, neither expiry nor cancellation may call
+  // back, even when the terminal CQE is already waiting in the Ring.
+  static void abandonTimeout(TimeoutPacket *packet)
+  {
+    auto active = activeTimeoutUserDataByPacket.find(packet);
+    if (active == activeTimeoutUserDataByPacket.end()) return;
+    const uint64_t target = active->second;
+    activeTimeoutUserDataByPacket.erase(active);
+    timeoutTrackingByUserData.find(target)->second.packet = nullptr;
+    struct io_uring_sqe *sqe = getSQESafe();
+    io_uring_prep_timeout_remove(sqe, target, 0);
+    setUserData(sqe, Operation::cancel, nullptr);
   }
 
   // nothing says we can't just use regular cancel for this, but might as well do it this way
@@ -3042,6 +3091,11 @@ public:
                 waitForSignals();
               }
 
+              break;
+            }
+          case Operation::timeoutUpdate:
+            {
+              timeoutTrackingByUserData.erase(user_data);
               break;
             }
           case Operation::cancel:

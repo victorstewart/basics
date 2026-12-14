@@ -1089,6 +1089,72 @@ static void testTimeoutPacketCancelAndImmediateReuseIgnoresStaleCompletion(TestS
   EXPECT_EQ(suite, interfacer.reusedCompletions, uint32_t(1));
 }
 
+static void testTimeoutAbandonmentAndQueuedDurationLifetime(TestSuite& suite)
+{
+  struct Timers final : RingInterface {
+    TimeoutPacket reused, updated, abandoned, guard;
+    unsigned reusedFires = 0, updatedFires = 0, unexpected = 0;
+    bool finished = false;
+
+    void timeoutHandler(TimeoutPacket *packet, int result) override
+    {
+      if (packet == &guard && result == -ETIME)
+      {
+        finished = true;
+        Ring::exit = true;
+      }
+      else if (packet == &reused && result == -ETIME) ++reusedFires;
+      else if (packet == &updated && result == -ETIME) ++updatedFires;
+      else ++unexpected;
+    }
+  } timers;
+
+  Ring::interfacer = &timers;
+  Ring::lifecycler = nullptr;
+  Ring::exit = Ring::shuttingDown = false;
+  Ring::createRing(32, 64, 4, 2, -1, -1, 4);
+
+  // Both the initial SQE and the update may still await submission when
+  // the owner dies. Neither their CQEs nor the remove may dispatch it.
+  {
+    TimeoutPacket dying;
+    dying.setTimeoutMs(1000);
+    Ring::queueTimeout(&dying);
+    dying.setTimeoutMs(5);
+    Ring::queueUpdateTimeout(&dying);
+    Ring::abandonTimeout(&dying);
+    Ring::abandonTimeout(&dying);
+  }
+
+  timers.abandoned.setTimeoutMs(5);
+  Ring::queueTimeoutMultishot(&timers.abandoned);
+  timers.reused.setTimeoutMs(1);
+  Ring::queueTimeoutMultishot(&timers.reused);
+  Ring::submitPending();
+  Ring::abandonTimeout(&timers.abandoned);
+  Ring::abandonTimeout(&timers.reused);
+  Ring::queueTimeout(&timers.reused);
+  timers.reused.setTimeoutMs(1000); // must not change the queued 1 ms arm
+
+  timers.updated.setTimeoutMs(1000);
+  Ring::queueTimeout(&timers.updated);
+  timers.updated.setTimeoutMs(2);
+  Ring::queueUpdateTimeout(&timers.updated);
+  timers.updated.setTimeoutMs(1000); // must not change the queued 2 ms update
+
+  timers.guard.setTimeoutMs(100);
+  Ring::queueTimeout(&timers.guard);
+  Ring::start();
+  Ring::shutdownForExec();
+  Ring::interfacer = nullptr;
+  Ring::exit = Ring::shuttingDown = false;
+
+  EXPECT_TRUE(suite, timers.finished);
+  EXPECT_EQ(suite, timers.unexpected, 0u);
+  EXPECT_EQ(suite, timers.reusedFires, 1u);
+  EXPECT_EQ(suite, timers.updatedFires, 1u);
+}
+
 static void testRingStartAdvancesCompletionBeforeExit(TestSuite& suite)
 {
   struct ExitOnTimeoutInterface : RingInterface {
@@ -2530,6 +2596,13 @@ int main()
     testRingMessageSenderErrorReportsInvalidTarget(suite);
     return suite.finish("ring integration tests");
   }
+  if (std::getenv("BASICS_TEST_TIMEOUT_ABANDON") != nullptr)
+  {
+    testTimeoutAbandonmentAndQueuedDurationLifetime(suite);
+    testTimeoutPacketCancelAndImmediateReuseIgnoresStaleCompletion(suite);
+    testMultishotTimeoutCancellationIsTerminal(suite);
+    return suite.finish("ring integration tests");
+  }
   if (std::getenv("BASICS_TEST_MULTISHOT_TIMEOUT_CANCEL") != nullptr)
   {
     testMultishotTimeoutCancellationIsTerminal(suite);
@@ -2567,6 +2640,7 @@ int main()
   testCompletionBatchCanQuiesceRing(suite);
   testMultishotTimeoutCancellationIsTerminal(suite);
   testTimeoutPacketCancelAndImmediateReuseIgnoresStaleCompletion(suite);
+  testTimeoutAbandonmentAndQueuedDurationLifetime(suite);
   testRingStartAdvancesCompletionBeforeExit(suite);
   testShutdownCompletionReportsKernelResult(suite);
   testShutdownAfterSendReachesTcpPeerEof(suite);
