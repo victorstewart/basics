@@ -15,6 +15,7 @@
 #include <cstdlib>
 
 #include "networking/ring.interfaces.h"
+#include "networking/ring.stall.recorder.h"
 #include "networking/guardian.h"
 #include "networking/message.h"
 #include "networking/pool.h"
@@ -87,6 +88,40 @@ public:
 
   using RawPollTicket = uint64_t;
   static constexpr RawPollTicket invalidRawPollTicket = 0;
+
+#if BASICS_RING_STALL_RECORDER
+  static const char *operationName(Operation op)
+  {
+    switch (op)
+    {
+      case Operation::signal: return "signal";
+      case Operation::cancel: return "cancel";
+      case Operation::recv: return "recv";
+      case Operation::recvmsg: return "recvmsg";
+      case Operation::recvmsgMultishot: return "recvmsgMultishot";
+      case Operation::accept: return "accept";
+      case Operation::acceptMultishot: return "acceptMultishot";
+      case Operation::socketCommand: return "socketCommand";
+      case Operation::linkTimeout: return "linkTimeout";
+      case Operation::timeout: return "timeout";
+      case Operation::timeoutMultishot: return "timeoutMultishot";
+      case Operation::send: return "send";
+      case Operation::sendmsg: return "sendmsg";
+      case Operation::poll: return "poll";
+      case Operation::connect: return "connect";
+      case Operation::close: return "close";
+      case Operation::closeRaw: return "closeRaw";
+      case Operation::shutdown: return "shutdown";
+      case Operation::tcpFastOpen: return "tcpFastOpen";
+      case Operation::ringMessage: return "ringMessage";
+      case Operation::waitid: return "waitid";
+      case Operation::writeFile: return "writeFile";
+      case Operation::fsyncFile: return "fsyncFile";
+      case Operation::rawFDPoll: return "rawFDPoll";
+    }
+    return "unknown";
+  }
+#endif
 
 private:
   static constexpr uint32_t completionDispatchBatchLimit = 2048;
@@ -2722,6 +2757,9 @@ public:
     {
       count = 0;
       io_uring_submit_and_wait(&ring, 1); // calls __sys_io_uring_enter if needs to
+#if BASICS_RING_STALL_RECORDER
+      RingStallRecorder::beginIteration();
+#endif
 
       io_uring_for_each_cqe(&ring, head, cqe) // this is just a for loop
       {
@@ -2735,6 +2773,20 @@ public:
         op = getOpFromUserData(user_data);
         object = getObjectFromUserData(user_data);
         result = cqe->res;
+#if BASICS_RING_STALL_RECORDER
+        {
+          int32_t stallTopic = -1;
+          if (op == Operation::ringMessage && result > 0 && object != nullptr)
+          {
+            String *container = static_cast<String *>(object);
+            if (container->size() >= sizeof(Message))
+            {
+              stallTopic = int32_t(reinterpret_cast<Message *>(container->data())->topic);
+            }
+          }
+          RingStallRecorder::beginEntry(int16_t(op), operationName(op), result, stallTopic, object);
+        }
+#endif
 
         if (op == Operation::timeout || op == Operation::timeoutMultishot)
         {
@@ -2745,6 +2797,10 @@ public:
             continue;
           }
           object = packet;
+#if BASICS_RING_STALL_RECORDER
+          RingStallRecorder::describeTimeout(packet->flags, uint64_t(packet->identifier), packet->originator,
+                                             packet->dispatcher ? &typeid(*packet->dispatcher) : nullptr);
+#endif
         }
 
         switch (op) // ignore if cancelled or closed
@@ -3308,8 +3364,14 @@ public:
       io_uring_cq_advance(&ring, count);
       if (interfacer && count > 0)
       {
+#if BASICS_RING_STALL_RECORDER
+        RingStallRecorder::beginBatchHandler();
+#endif
         interfacer->completionBatchHandler(count);
       }
+#if BASICS_RING_STALL_RECORDER
+      RingStallRecorder::endIteration(count, interfacer, interfacer ? &typeid(*interfacer) : nullptr);
+#endif
       if (exit)
       {
         return;

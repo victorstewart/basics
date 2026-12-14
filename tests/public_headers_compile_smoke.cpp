@@ -8,10 +8,16 @@
 #include "services/vault.h"
 #include "types/types.containers.h"
 #include "networking/multi.curl.client.h"
+#include "networking/ring.h"
+
+// The stall recorder is off by default and its macros compile to nothing.
+static_assert(BASICS_RING_STALL_RECORDER == 0);
 
 int main()
 {
   static_assert(MultiCurlClient::maximumConcurrentStreams == 32);
+  RING_STALL_NOTE("smoke", 1);
+  RING_STALL_THREAD_NAME("smoke");
   String value("alpha");
 
   Vector<int> numbers;
