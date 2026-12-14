@@ -226,6 +226,7 @@ endif()
 if (BASICS_VALIDATE_DEPOFILE_VERSIONS_ONLY)
   return()
 endif()
+basics_require_depos_branch(BASICS_DEPOS_COMMIT)
 depos_depend("${_basics_self_depofile}")
 
 function(_basics_configure_dev_compile_target target optimization_flag)
@@ -490,6 +491,8 @@ add_test(
   COMMAND
     "${CMAKE_COMMAND}"
       "-DBASICS_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+      "-DBASICS_DEPOS_SOURCE_DIR=${DEPOS_BOOTSTRAP_DIR}/source"
+      "-DBASICS_DEPOS_COMMIT=${BASICS_DEPOS_COMMIT}"
       -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/assert_depos_bootstrap_contract.cmake"
 )
 

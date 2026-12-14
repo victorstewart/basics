@@ -182,7 +182,7 @@ endfunction()
 if (NOT DEFINED DEPOS_BOOTSTRAP_VERSION OR DEPOS_BOOTSTRAP_VERSION STREQUAL "")
   set(
     DEPOS_BOOTSTRAP_VERSION
-    "0.5.7"
+    "0.5.8"
     CACHE STRING
     "Pinned depos version used when bootstrapping locally with Cargo"
   )
@@ -314,6 +314,25 @@ function(depos_default_root out_var)
   set(${out_var} "${_depos_runtime_root}" PARENT_SCOPE)
 endfunction()
 
+function(_depos_variant_host_os out_var)
+  set(_depos_host_os "${CMAKE_HOST_SYSTEM_NAME}")
+  if (_depos_host_os STREQUAL "" AND CMAKE_HOST_WIN32)
+    set(_depos_host_os "windows")
+  elseif (_depos_host_os STREQUAL "")
+    execute_process(COMMAND uname -s OUTPUT_VARIABLE _depos_host_os OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+  endif()
+  string(TOLOWER "${_depos_host_os}" _depos_host_os)
+  if (_depos_host_os STREQUAL "darwin")
+    set(_depos_host_os "macos")
+  endif()
+  if (NOT (_depos_host_os STREQUAL "linux"
+           OR _depos_host_os STREQUAL "macos"
+           OR _depos_host_os STREQUAL "windows"))
+    message(FATAL_ERROR "depos: unsupported host OS '${_depos_host_os}' for store variants; expected Linux, macOS, or Windows.")
+  endif()
+  set(${out_var} "${_depos_host_os}" PARENT_SCOPE)
+endfunction()
+
 function(depos_default_variant out_var)
   string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _depos_arch)
   if (_depos_arch STREQUAL "")
@@ -337,10 +356,13 @@ function(depos_default_variant out_var)
   if (_depos_arch STREQUAL "arm64")
     set(_depos_arch "aarch64")
   endif()
+  # Variants name the host OS (matching the depos CLI) so a macOS host and a
+  # Linux guest sharing one depos root never share store artifacts.
+  _depos_variant_host_os(_depos_host_os)
   if (DEPOS_TARGET_PLATFORM STREQUAL "host")
-    set(_depos_variant "${_depos_arch}-${_depos_arch}_v1")
+    set(_depos_variant "${_depos_host_os}-${_depos_arch}-${_depos_arch}_v2")
   else()
-    set(_depos_variant "${_depos_arch}-${_depos_arch}-${DEPOS_TARGET_PLATFORM}_v1")
+    set(_depos_variant "${_depos_host_os}-${_depos_arch}-${_depos_arch}-${DEPOS_TARGET_PLATFORM}_v2")
   endif()
   set(${out_var} "${_depos_variant}" PARENT_SCOPE)
 endfunction()
@@ -463,7 +485,14 @@ function(_depos_load_state out_mode out_executable out_root out_namespace out_ve
   set(${out_host_runtime} "${DEPOS_STATE_HOST_RUNTIME}" PARENT_SCOPE)
 endfunction()
 
+# Probes a depos runtime. An optional fourth argument names the exact version
+# the runtime must report; project-local bootstrap runtimes must match the
+# pinned DEPOS_BOOTSTRAP_VERSION exactly.
 function(_depos_probe_runtime out_valid out_reason executable)
+  set(_depos_expected_version "")
+  if (ARGC GREATER 3)
+    set(_depos_expected_version "${ARGV3}")
+  endif()
   if (NOT EXISTS "${executable}" OR IS_DIRECTORY "${executable}")
     set(${out_valid} FALSE PARENT_SCOPE)
     set(${out_reason} "runtime does not exist: ${executable}" PARENT_SCOPE)
@@ -486,6 +515,12 @@ function(_depos_probe_runtime out_valid out_reason executable)
   if (NOT "${_depos_probe_stdout}" MATCHES "^depos [0-9]+\\.[0-9]+\\.[0-9]+([-+][0-9A-Za-z.-]+)?$")
     set(${out_valid} FALSE PARENT_SCOPE)
     set(${out_reason} "command '${executable} --version' did not report a Depos semantic version: '${_depos_probe_stdout}'" PARENT_SCOPE)
+    return()
+  endif()
+  if (NOT "${_depos_expected_version}" STREQUAL ""
+      AND NOT "${_depos_probe_stdout}" STREQUAL "depos ${_depos_expected_version}")
+    set(${out_valid} FALSE PARENT_SCOPE)
+    set(${out_reason} "command '${executable} --version' reported '${_depos_probe_stdout}', which does not match the pinned DEPOS_BOOTSTRAP_VERSION ${_depos_expected_version}" PARENT_SCOPE)
     return()
   endif()
   set(${out_valid} TRUE PARENT_SCOPE)
@@ -569,7 +604,12 @@ function(_depos_bootstrap_with_cargo out_var)
   if (NOT EXISTS "${_depos_bootstrap_binary}")
     message(FATAL_ERROR "cargo install completed but did not produce ${_depos_bootstrap_binary}")
   endif()
-  _depos_probe_runtime(_depos_bootstrap_valid _depos_bootstrap_reason "${_depos_bootstrap_binary}")
+  _depos_probe_runtime(
+    _depos_bootstrap_valid
+    _depos_bootstrap_reason
+    "${_depos_bootstrap_binary}"
+    "${DEPOS_BOOTSTRAP_VERSION}"
+  )
   if (NOT _depos_bootstrap_valid)
     message(FATAL_ERROR "cargo install produced an unusable depos runtime: ${_depos_bootstrap_reason}")
   endif()
@@ -650,7 +690,12 @@ function(_depos_resolve_runtime out_executable out_root out_local_mode out_names
       AND "${_depos_state_version}" STREQUAL "${DEPOS_BOOTSTRAP_VERSION}"
       AND "${_depos_state_root}" STREQUAL "${_depos_requested_local_root}"
       AND "${_depos_state_host_runtime}" STREQUAL "${_depos_current_host_runtime}")
-    _depos_probe_runtime(_depos_state_valid _depos_state_reason "${_depos_state_executable}")
+    _depos_probe_runtime(
+      _depos_state_valid
+      _depos_state_reason
+      "${_depos_state_executable}"
+      "${DEPOS_BOOTSTRAP_VERSION}"
+    )
     if (NOT _depos_state_valid)
       _depos_status("ignoring unusable cached runtime state: ${_depos_state_reason}")
     else()
@@ -670,7 +715,12 @@ function(_depos_resolve_runtime out_executable out_root out_local_mode out_names
   endif()
 
   _depos_bootstrap_binary_path(_depos_bootstrap_binary)
-  _depos_probe_runtime(_depos_bootstrap_valid _depos_bootstrap_reason "${_depos_bootstrap_binary}")
+  _depos_probe_runtime(
+    _depos_bootstrap_valid
+    _depos_bootstrap_reason
+    "${_depos_bootstrap_binary}"
+    "${DEPOS_BOOTSTRAP_VERSION}"
+  )
   if (_depos_bootstrap_valid)
     _depos_effective_root(_depos_root TRUE)
     _depos_visible_namespace(_depos_namespace TRUE)
@@ -993,6 +1043,11 @@ function(_depos_add_pending_depofile depofile name version target root local_mod
   else()
     _depos_depofile_search_root_from_path(_depos_search_root "${depofile}")
   endif()
+
+  # Registration happens only at configure time. Without this, an edited
+  # recipe keeps the build linked against the previous materialization until
+  # someone reconfigures by hand.
+  set_property(DIRECTORY "${CMAKE_SOURCE_DIR}" APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${depofile}")
 
   _depos_depofile_needs_register(_depos_needs_register "${depofile}" "${name}" "${version}" "${root}" ${local_mode})
   if (_depos_needs_register)
