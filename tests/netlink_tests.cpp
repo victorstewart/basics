@@ -1096,11 +1096,15 @@ static void testWrapperHelpers(TestSuite& suite)
 {
   VethPair vethPair;
   vethPair.setNames("demo"_ctv);
+  EXPECT_EQ(suite, vethPair.host.ifidx, uint32_t(0));
+  EXPECT_EQ(suite, vethPair.peer.ifidx, uint32_t(0));
   EXPECT_STRING_EQ(suite, vethPair.host.name, "demo_veth0"_ctv);
   EXPECT_STRING_EQ(suite, vethPair.peer.name, "demo_veth1"_ctv);
 
   NetkitPair netkitPair;
   netkitPair.setNames("demo"_ctv);
+  EXPECT_EQ(suite, netkitPair.host.ifidx, uint32_t(0));
+  EXPECT_EQ(suite, netkitPair.peer.ifidx, uint32_t(0));
   EXPECT_STRING_EQ(suite, netkitPair.host.name, "demo_netkit0"_ctv);
   EXPECT_STRING_EQ(suite, netkitPair.peer.name, "demo_netkit1"_ctv);
 }

@@ -2320,7 +2320,7 @@ private:
 public:
 
   String name;
-  uint32_t ifidx;
+  uint32_t ifidx = 0; // Pair teardown treats a positive index as a device to remove.
   uint32_t mtu = 0;
   uint8_t mac[6];
 
