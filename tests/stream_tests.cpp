@@ -1,6 +1,7 @@
 // Copyright 2026 Victor Stewart
 // SPDX-License-Identifier: Apache-2.0
 #include "tests/test_support.h"
+#include "tests/aegis_fixture.h"
 
 #include <cstdint>
 #include <cstring>
@@ -308,7 +309,7 @@ static void testAegisQueuedFramesStaySaneBehindInFlightSubscriberHandshake(TestS
   sender.secret = secret;
   sender.service = service;
 
-  const uint64_t pairingHash = AegisStream::generateSecretServiceHash(secret, service);
+  const uint64_t pairingHash = AegisStream::generateSecretHash(secret);
   sender.wBuffer.append(pairingHash);
   sender.wBuffer.noteSendQueued();
 
@@ -356,17 +357,19 @@ static void testAegisQueuedFramesStaySaneBehindInFlightSubscriberHandshake(TestS
 static void testAegisHelpersAndReset(TestSuite& suite)
 {
   AuxTFOStream stream;
-  stream.secret = (uint128_t(0x1111222233334444ULL) << 64) | uint128_t(0x5555666677778888ULL);
+  stream.secret = AegisFixture::secret;
   stream.service = 0x0123456789abcdefULL;
   stream.role = ServiceRole::advertiser;
-  stream.aux = String("aux"_ctv);
+  stream.aux = String("mesh-aegis"_ctv);
 
   String tfoData = stream.generateTFOData();
   EXPECT_EQ(suite, tfoData.size(), uint64_t(sizeof(uint64_t) + stream.aux.size()));
 
   uint64_t hash = 0;
   std::memcpy(&hash, tfoData.data(), sizeof(hash));
-  EXPECT_EQ(suite, hash, AegisStream::generateSecretServiceHash(stream.secret, stream.service));
+  EXPECT_EQ(suite, hash, AegisFixture::hash);
+  ++stream.service;
+  EXPECT_STRING_EQ(suite, stream.generateTFOData(), tfoData);
   EXPECT_TRUE(suite, std::memcmp(tfoData.data() + sizeof(hash), stream.aux.data(), stream.aux.size()) == 0);
 
   for (int64_t value = 0; value < 1030; ++value)

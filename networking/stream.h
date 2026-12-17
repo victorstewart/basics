@@ -528,17 +528,13 @@ public:
     inboundQueuedAtHead = 0;
   }
 
-  static uint64_t generateSecretServiceHash(uint128_t secret, uint64_t service)
+  static uint64_t generateSecretHash(uint128_t secret)
   {
-    uint8_t input[24];
-
-    memcpy(input, (uint8_t *)&secret, 16);
-    memcpy(input + 16, (uint8_t *)&service, 8);
-
+    static_assert(sizeof(secret) == 16);
     // Pairing hash must be stable across processes/threads.
     // Hasher::hash is intentionally per-thread random-seeded, so use gxhash64 with a fixed seed here.
     constexpr int64_t pairingHashSeed = 0x4d595df4d0f33173LL;
-    return gxhash64(input, sizeof(input), pairingHashSeed);
+    return gxhash64(&secret, sizeof(secret), pairingHashSeed);
   }
 
   virtual String generateAuxTFOData(void)
@@ -549,7 +545,7 @@ public:
   String generateTFOData(void)
   {
     String tfoData;
-    tfoData.append(AegisStream::generateSecretServiceHash(secret, service));
+    tfoData.append(AegisStream::generateSecretHash(secret));
     tfoData.append(generateAuxTFOData());
     return tfoData;
   }

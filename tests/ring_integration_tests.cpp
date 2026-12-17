@@ -1,6 +1,7 @@
 // Copyright 2026 Victor Stewart
 // SPDX-License-Identifier: Apache-2.0
 #include "tests/test_support.h"
+#include "tests/aegis_fixture.h"
 
 #include <arpa/inet.h>
 #include <algorithm>
@@ -625,9 +626,8 @@ struct QueuedSendDrainInterface : RingInterface {
   AegisStream acceptedStream;
   TimeoutPacket deadline;
 
-  uint128_t secret = (uint128_t(0x13579bdf2468ace0ULL) << 64) | uint128_t(0x0fedcba987654321ULL);
+  uint128_t secret = AegisFixture::secret;
   uint64_t service = 0x0123456789abcdefULL;
-  uint64_t pairingHash = 0;
   uint64_t expectedBytes = 0;
   Vector<int> sendResults;
   std::vector<String> plaintexts;
@@ -642,7 +642,6 @@ struct QueuedSendDrainInterface : RingInterface {
   {
     deadline.setTimeoutMs(1000);
     configureLoopbackListener(listener);
-    pairingHash = AegisStream::generateSecretServiceHash(secret, service);
   }
 
   void maybeStop()
@@ -668,8 +667,8 @@ struct QueuedSendDrainInterface : RingInterface {
     acceptedStream.service = service;
     acceptedStream.fslot = fslot;
     acceptedStream.isFixedFile = true;
-    acceptedStream.wBuffer.append(pairingHash);
-    expectedBytes = sizeof(pairingHash);
+    acceptedStream.wBuffer.append(acceptedStream.generateTFOData());
+    expectedBytes = sizeof(AegisFixture::hash);
     Ring::queueSend(&acceptedStream);
 
     for (uint64_t requestID = 1; requestID <= 32; ++requestID)
@@ -2332,7 +2331,7 @@ static void testQueuedSendDrainsFramesBehindCompletedHandshake(TestSuite& suite)
 
   uint64_t receivedHash = 0;
   std::memcpy(&receivedHash, received.data(), sizeof(receivedHash));
-  EXPECT_EQ(suite, receivedHash, interfacer.pairingHash);
+  EXPECT_EQ(suite, receivedHash, AegisFixture::hash);
 
   AegisStream receiver;
   receiver.secret = interfacer.secret;
