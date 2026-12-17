@@ -117,6 +117,10 @@ private:
         {
           return "locked";
         }
+      case TDB_ERR_ROOT_EXECUTION:
+        {
+          return "refused to open as root";
+        }
       case TDB_ERR_UNKNOWN:
       default:
         {

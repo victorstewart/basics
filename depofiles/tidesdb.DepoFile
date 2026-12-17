@@ -1,13 +1,13 @@
-# Published Nametag-qualified TidesDB 10.2.1 recovery foundation.
+# Published Nametag-qualified TidesDB 10.3.0 recovery foundation.
 NAME tidesdb
-VERSION 10.2.1.20261105.213722
+VERSION 10.3.0.20261214.160955
 SYSTEM_LIBS ALLOW
-# Upstream master at the merge of tidesdb/tidesdb#703.
+# Upstream master at the merge of tidesdb/tidesdb#714, after the value-log reclaim fence (5cccfc3).
 DEPENDS zstd VERSION 1.5.7
 DEPENDS snappy VERSION 1.2.2
 DEPENDS lz4 VERSION 1.10.0
-SOURCE URL https://github.com/tidesdb/tidesdb/archive/3f2ca62fa943c444f206cb5b151f4e2090ba1c2f.tar.gz
-SHA256 b53c39e852901a6724034a692bfd204b56437f310c24da43037d3074a63398ab
+SOURCE URL https://github.com/tidesdb/tidesdb/archive/0a02953361bae90159c21dba1ca93650ea83e036.tar.gz
+SHA256 84eec7fe1e1ba4128d3d2db396856e41f782c40c77c69ee45660b00b45a12702
 BUILD_SYSTEM CMAKE
 CMAKE_ARG "-DCMAKE_PREFIX_PATH=${dep:zstd};${dep:snappy};${dep:lz4}"
 CMAKE_ARG "-DCMAKE_C_FLAGS=-I${dep:zstd}/include -I${dep:snappy}/include -I${dep:lz4}/include"
