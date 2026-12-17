@@ -137,8 +137,11 @@ function(_basics_prepare_self_depofile out_var)
   endforeach()
   file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/includes.h" DESTINATION "${_basics_source_root}")
 
+  # Staging recreates directories on every configure. Keep their timestamps
+  # out of the source digest consumed by Depos and downstream recipes.
   execute_process(
-    COMMAND "${CMAKE_COMMAND}" -E tar cf "${_basics_archive}" --format=gnutar source
+    COMMAND "${CMAKE_COMMAND}" -E tar cf "${_basics_archive}" --format=gnutar
+      "--mtime=2000-01-01 00:00:00 UTC" source
     WORKING_DIRECTORY "${_basics_self_root}"
     RESULT_VARIABLE _basics_archive_result
     ERROR_VARIABLE _basics_archive_error
