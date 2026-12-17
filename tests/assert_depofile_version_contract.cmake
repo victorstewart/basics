@@ -40,6 +40,8 @@ endfunction()
 # published in Basics source archives. Its rc.9 VERSION must not be rejected.
 set(_basics_valid "${TEST_ROOT}/valid.DepoFile")
 _basics_write_fixture("${_basics_valid}" "0.4.14-rc.9" "1.2.3-rc.7")
+# Simulate staging the same source on different days without sleeping.
+set(ENV{SOURCE_DATE_EPOCH} 946684800)
 _basics_configure_contract(valid_rc "${_basics_valid}" TRUE)
 set(_basics_self_depofile "${TEST_ROOT}/valid_rc/.deps/basics-self/basics.DepoFile")
 if (NOT EXISTS "${_basics_self_depofile}")
@@ -65,3 +67,10 @@ foreach(_basics_case IN ITEMS
   _basics_write_fixture("${_basics_fixture}" "${_basics_package_version}" "${_basics_dependency_version}")
   _basics_configure_contract("reject_${_basics_label}" "${_basics_fixture}" FALSE)
 endforeach()
+
+set(ENV{SOURCE_DATE_EPOCH} 946771200)
+_basics_configure_contract(valid_rc "${_basics_valid}" TRUE)
+file(READ "${_basics_self_depofile}" _basics_reconfigured)
+if (NOT _basics_reconfigured STREQUAL _basics_self_contents)
+  message(FATAL_ERROR "Reconfiguring unchanged Basics sources changed the local archive identity.")
+endif()
