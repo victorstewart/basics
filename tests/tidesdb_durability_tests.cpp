@@ -218,6 +218,15 @@ static void testColumnFamilyCacheCrossThreadHandoff(TestSuite& suite)
   String workerFailure;
   std::thread worker([&]() {
     Hasher::setThreadSeed(0x2222222222222222LL);
+    // Each family the opener cached must be found from this thread. A
+    // missed lookup would be re-resolved by name and still succeed, so the
+    // reads and writes below cannot show it.
+    for (uint32_t index = 0; workerCache && index < columnFamilyCount; ++index)
+    {
+      char name[32] = {};
+      std::snprintf(name, sizeof(name), "worker-handoff-%u", index);
+      workerCache = db.columnFamilies.find(String(name)) != db.columnFamilies.end();
+    }
     for (uint32_t index = 0; index < columnFamilyCount; ++index)
     {
       char name[32] = {};
@@ -231,7 +240,7 @@ static void testColumnFamilyCacheCrossThreadHandoff(TestSuite& suite)
         return;
       }
     }
-    workerCache = db.columnFamilies.size() == columnFamilyCount;
+    workerCache = workerCache && db.columnFamilies.size() == columnFamilyCount;
     for (uint32_t index = 0; workerCache && index < columnFamilyCount; ++index)
     {
       char name[32] = {};
@@ -249,6 +258,7 @@ static void testColumnFamilyCacheCrossThreadHandoff(TestSuite& suite)
   {
     char name[32] = {};
     std::snprintf(name, sizeof(name), "worker-handoff-%u", index);
+    EXPECT_TRUE(suite, db.columnFamilies.find(String(name)) != db.columnFamilies.end());
     String value;
     failure.clear();
     EXPECT_TRUE(suite, db.read(String(name), "key"_ctv, value, &failure));
