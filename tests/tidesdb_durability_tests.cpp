@@ -13,9 +13,12 @@
 #include <string_view>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 
+#define private public // test-only inspection of TidesDB's owned column-family cache
 #include "databases/embedded/tidesdb.h"
+#undef private
 #include "services/filesystem.h"
 
 #if defined(__linux__)
@@ -184,6 +187,71 @@ static size_t directoryEntryCountWithSuffix(
 
 } // namespace
 
+// The store is opened on one thread and its column-family cache used from a
+// persistence worker with a different hash seed. The cache's map uses
+// Hasher::SeedPolicy::global_shared; with a per-thread seed the worker would
+// miss every cached family and reopen it, and the opener would then miss the
+// worker's entries.
+static void testColumnFamilyCacheCrossThreadHandoff(TestSuite& suite)
+{
+  TempDirectory tempDirectory;
+  EXPECT_TRUE(suite, tempDirectory.valid());
+  if (!tempDirectory.valid()) return;
+
+  constexpr uint32_t columnFamilyCount = 64;
+  String failure;
+  Hasher::setThreadSeed(0x1111111111111111LL);
+  TidesDB db(String(tempDirectory.path()), TidesDB::Durability::inherit);
+  for (uint32_t index = 0; index < columnFamilyCount; ++index)
+  {
+    char name[32] = {};
+    std::snprintf(name, sizeof(name), "worker-handoff-%u", index);
+    failure.clear();
+    EXPECT_TRUE(suite, db.write(String(name), "key"_ctv, "main"_ctv, &failure));
+  }
+
+  bool workerWrites = true, workerCache = true;
+  String workerFailure;
+  std::thread worker([&]() {
+    Hasher::setThreadSeed(0x2222222222222222LL);
+    for (uint32_t index = 0; index < columnFamilyCount; ++index)
+    {
+      char name[32] = {};
+      std::snprintf(name, sizeof(name), "worker-handoff-%u", index);
+      String value;
+      workerFailure.clear();
+      if (!db.read(String(name), "key"_ctv, value, &workerFailure) || value != "main"_ctv ||
+          !db.write(String(name), "key"_ctv, "worker"_ctv, &workerFailure))
+      {
+        workerWrites = false;
+        return;
+      }
+    }
+    workerCache = db.columnFamilies.size() == columnFamilyCount;
+    for (uint32_t index = 0; workerCache && index < columnFamilyCount; ++index)
+    {
+      char name[32] = {};
+      std::snprintf(name, sizeof(name), "worker-handoff-%u", index);
+      workerCache = db.columnFamilies.find(String(name)) != db.columnFamilies.end();
+    }
+  });
+  worker.join();
+  EXPECT_TRUE(suite, workerWrites);
+  EXPECT_TRUE(suite, workerCache);
+
+  Hasher::setThreadSeed(0x3333333333333333LL);
+  EXPECT_EQ(suite, db.columnFamilies.size(), size_t(columnFamilyCount));
+  for (uint32_t index = 0; index < columnFamilyCount; ++index)
+  {
+    char name[32] = {};
+    std::snprintf(name, sizeof(name), "worker-handoff-%u", index);
+    String value;
+    failure.clear();
+    EXPECT_TRUE(suite, db.read(String(name), "key"_ctv, value, &failure));
+    EXPECT_TRUE(suite, value == "worker"_ctv);
+  }
+}
+
 int main()
 {
 #if !defined(__linux__)
@@ -191,6 +259,7 @@ int main()
   return 0;
 #else
   TestSuite suite;
+  testColumnFamilyCacheCrossThreadHandoff(suite);
   TempDirectory tempDirectory;
   EXPECT_TRUE(suite, tempDirectory.valid());
   if (tempDirectory.valid() == false)
