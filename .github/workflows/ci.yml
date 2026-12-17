@@ -1,0 +1,78 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.runner }} / TidesDB ${{ matrix.tidesdb }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-26.04
+            tidesdb: 'ON'
+          - runner: ubuntu-26.04-arm
+            tidesdb: 'OFF'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      CC: clang
+      CXX: clang++
+      TIDESDB: ${{ matrix.tidesdb }}
+      CMAKE_BUILD_PARALLEL_LEVEL: '2'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Configure the static consumer package
+        run: |
+          cmake -S . -B .run/ci -G Ninja \
+            -DBASICS_MIMALLOC_MODE=OBJECT \
+            -DBASICS_DEPENDENCY_LINK_MODE=STATIC \
+            -DBASICS_ENABLE_TIDESDB="$TIDESDB"
+      - name: Build and run focused tests
+        shell: bash
+        run: |
+          targets=(basics_public_headers_smoke basics_codec_tests basics_containers_tests basics_string_tests)
+          if [[ "$TIDESDB" == ON ]]; then
+            targets+=(basics_tidesdb_durability_tests)
+          fi
+          cmake --build .run/ci --target "${targets[@]}"
+          for test in "${targets[@]}" basics_tidesdb_package_contract basics_depos_bootstrap_contract; do
+            ctest --test-dir .run/ci --no-tests=error --output-on-failure -R "^$test$"
+          done
+
+  packaging:
+    # The native targets require Linux headers and liburing.
+    name: macOS package contracts
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check version alignment and release generation
+        run: |
+          for check in depofile_version_contract release_depofile_generator source_release_producer; do
+            cmake -DBASICS_SOURCE_DIR="$PWD" -DTEST_ROOT="$PWD/.run/ci/$check" \
+              -P "tests/assert_$check.cmake"
+          done
+          for mode in ON OFF; do
+            build="$PWD/.run/ci/$mode"
+            cmake -S . -B "$build" -DBASICS_VALIDATE_DEPOFILE_VERSIONS_ONLY=ON \
+              -DBASICS_MIMALLOC_MODE=OBJECT -DBASICS_DEPENDENCY_LINK_MODE=STATIC \
+              -DBASICS_ENABLE_TIDESDB="$mode"
+            cmake -DBASICS_PACKAGE_DEPOFILE="$build/.deps/basics-self/basics.DepoFile" \
+              -DEXPECT_TIDESDB="$mode" -P tests/assert_tidesdb_package_contract.cmake
+          done
