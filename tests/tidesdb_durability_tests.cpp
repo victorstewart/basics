@@ -16,6 +16,10 @@
 #include <thread>
 #include <unistd.h>
 
+// Parse the containers before private is redefined: their own access
+// specifiers must stay as written.
+#include "networking/includes.h"
+#include "types/types.containers.h"
 #define private public // test-only inspection of TidesDB's owned column-family cache
 #include "databases/embedded/tidesdb.h"
 #undef private
