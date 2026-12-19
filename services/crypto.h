@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // #include <argon2/argon2.h>
 #include <includes.h>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <type_traits>
 #include <openssl/rand.h>
 #include <openssl/hmac.h>
@@ -18,9 +20,22 @@ constexpr bool isExtendedIntegralV =
     std::is_same_v<std::remove_cvref_t<T>, __int128_t> ||
     std::is_same_v<std::remove_cvref_t<T>, __uint128_t>;
 
+// Callers turn these bytes into keys, nonces, and secrets without checking
+// them, so a generator failure must stop the process: returning would hand out
+// whatever the buffer already held.
 static void fillWithSecureRandomBytes(uint8_t *buffer, uint32_t nBytes)
 {
-  RAND_bytes(buffer, nBytes);
+  constexpr uint32_t maximumChunk = uint32_t(std::numeric_limits<int>::max());
+  while (nBytes > 0)
+  {
+    const uint32_t chunk = nBytes < maximumChunk ? nBytes : maximumChunk;
+    if (RAND_bytes(buffer, int(chunk)) != 1)
+    {
+      std::abort();
+    }
+    buffer += chunk;
+    nBytes -= chunk;
+  }
 }
 
 static String randomString(uint32_t length)
