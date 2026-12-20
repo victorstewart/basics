@@ -334,6 +334,7 @@ _basics_add_test_executable(basics_happy_eyeballs_tests tests/happy_eyeballs_tes
 _basics_add_test_executable(basics_codec_fuzz_tests tests/codec_fuzz_tests.cpp)
 _basics_add_test_executable(basics_bitsery_tests tests/bitsery_tests.cpp)
 _basics_add_test_executable(basics_containers_tests tests/containers_tests.cpp)
+_basics_add_test_executable(basics_crypto_secure_random_tests tests/crypto_secure_random_tests.cpp)
 _basics_add_test_executable(basics_ebpf_program_tests tests/ebpf_program_tests.cpp)
 depos_link(basics_ebpf_program_tests__objects PRIVATE libbpf::libbpf)
 depos_link(basics_ebpf_program_tests PRIVATE libbpf::libbpf)
