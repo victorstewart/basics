@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <new>
 #include <poll.h>
@@ -133,6 +134,15 @@ static bool ringAndRingletSupported()
   }
 
   return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static void testShutdownClosesSignalFD(TestSuite& suite)
+{
+  Ring::createRing(32, 32, 8, 2, -1, -1, 8, false, RingProcessIntegration::isolatedWorker);
+  const int signalFD = Ring::getFDFromFixedFileSlot(0);
+  EXPECT_TRUE(suite, fcntl(signalFD, F_GETFD) >= 0);
+  Ring::shutdownForExec();
+  EXPECT_TRUE(suite, fcntl(signalFD, F_GETFD) == -1 && errno == EBADF);
 }
 
 static void isolatedWorkerSignalHandler(int)
@@ -2633,6 +2643,7 @@ int main()
     return suite.finish("ring integration tests");
   }
 
+  testShutdownClosesSignalFD(suite);
   testIsolatedWorkerRingPreservesProcessIntegration(suite);
   testEarlyManagedSignalMaskReachesWorkersAndRing(suite);
   runRingScenario(suite);

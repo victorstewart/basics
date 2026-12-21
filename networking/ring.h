@@ -2270,6 +2270,12 @@ public:
     }
     bufferRingsByBgid.clear();
 
+    // Unregistering files releases the ring's reference only. Slot zero
+    // also owns the process descriptor returned by signalfd().
+    if (fixedfiles != nullptr && fixedfiles[0] >= 0)
+    {
+      ::close(fixedfiles[0]);
+    }
     delete[] fixedfiles;
     fixedfiles = nullptr;
     fixedFileCapacity = 0;
