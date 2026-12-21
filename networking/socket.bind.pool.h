@@ -5,6 +5,7 @@
 #include <services/hash.h>
 #include <types/types.containers.h>
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <chrono>
 #include <cerrno>
@@ -160,8 +161,10 @@ public:
    using Clock = std::chrono::steady_clock;
    using TimePoint = Clock::time_point;
    static constexpr size_t maximumActiveLeases = 1024;
-   static constexpr size_t maximumTcpQuarantines = 4096;
-   static constexpr std::chrono::seconds tcpQuarantineDuration = std::chrono::seconds(120);
+   static constexpr size_t maximumRecentTcpCloses = 4096;
+   // Linux keeps a connection in TIME_WAIT this long when the local side
+   // closed first, and refuses to connect the same tuple again meanwhile.
+   static constexpr std::chrono::seconds tcpTimeWaitDuration = std::chrono::seconds(60);
 
    struct TimeSource
    {
@@ -251,10 +254,11 @@ private:
    TimeSource timeSource;
    bytell_hash_map<int, Lease> leasesByFd;
    bytell_hash_set<Tuple> activeTuples;
-   bytell_hash_map<Tuple, TimePoint> tcpQuarantines;
+   // When each recently closed tuple is certainly free. The pool cannot see
+   // which side closed first, so this only orders the choice of endpoint.
+   bytell_hash_map<Tuple, TimePoint> recentTcpCloses;
    size_t nextIpv4 = 0;
    size_t nextIpv6 = 0;
-   size_t activeTcpLeases = 0;
 
    static bool addressFrom(const sockaddr *address, socklen_t length, Address& out)
    {
@@ -347,14 +351,14 @@ private:
                  : BindStatus::systemFailure;
    }
 
-   void expireTcpQuarantines(void)
+   void expireRecentTcpCloses(void)
    {
       const TimePoint now = timeSource.now();
-      for (auto position = tcpQuarantines.begin(); position != tcpQuarantines.end();)
+      for (auto position = recentTcpCloses.begin(); position != recentTcpCloses.end();)
       {
          if (position->second <= now)
          {
-            position = tcpQuarantines.erase(position);
+            position = recentTcpCloses.erase(position);
          }
          else
          {
@@ -431,10 +435,8 @@ public:
          errno = EISCONN;
          return {AcquireStatus::systemFailure};
       }
-      expireTcpQuarantines();
-      if (leasesByFd.size() >= maximumActiveLeases ||
-          (socketType == SOCK_STREAM &&
-           tcpQuarantines.size() + activeTcpLeases >= maximumTcpQuarantines))
+      expireRecentTcpCloses();
+      if (leasesByFd.size() >= maximumActiveLeases)
       {
          errno = EADDRNOTAVAIL;
          return {AcquireStatus::exhausted};
@@ -447,46 +449,54 @@ public:
          return {AcquireStatus::exhausted};
       }
       size_t& cursor = remoteAddress.family == AF_INET ? nextIpv4 : nextIpv6;
+      struct Candidate
+      {
+         size_t index;
+         Tuple tuple;
+         TimePoint freeAt;
+      };
+      Vector<Candidate> candidates;
       for (size_t offset = 0; offset < endpointCount; ++offset)
       {
          const size_t index = (cursor + offset) % endpointCount;
          const LocalSocketBindSet::Endpoint *endpoint = bindSet.at(remoteAddress.family, index);
-         const sockaddr *local = reinterpret_cast<const sockaddr *>(&endpoint->address);
          Tuple tuple;
-         if (!addressFrom(local, endpoint->length, tuple.local))
+         if (!addressFrom(reinterpret_cast<const sockaddr *>(&endpoint->address), endpoint->length, tuple.local))
          {
             errno = EINVAL;
             return {AcquireStatus::systemFailure};
          }
          tuple.remote = remoteAddress;
          tuple.socketType = socketType;
-         if (activeTuples.contains(tuple) ||
-             (socketType == SOCK_STREAM && tcpQuarantines.contains(tuple)))
+         if (activeTuples.contains(tuple))
          {
             continue;
          }
+         const auto closed = recentTcpCloses.find(tuple);
+         candidates.push_back({index, tuple, closed == recentTcpCloses.end() ? TimePoint::min() : closed->second});
+      }
+      // Endpoints that are certainly free come first, in rotation, then the
+      // longest closed. Linux decides whether those can connect.
+      std::stable_sort(candidates.begin(), candidates.end(), [](const Candidate& left, const Candidate& right)
+      {
+         return left.freeAt < right.freeAt;
+      });
+      for (const Candidate& candidate : candidates)
+      {
+         const LocalSocketBindSet::Endpoint *endpoint = bindSet.at(remoteAddress.family, candidate.index);
          const BindStatus bindStatus = bindEndpoint(fd, *endpoint);
-         if (bindStatus != BindStatus::bound)
+         if (bindStatus == BindStatus::systemFailure)
          {
-            if (bindStatus == BindStatus::systemFailure)
-            {
-               return {AcquireStatus::systemFailure};
-            }
-            else if (socketType == SOCK_STREAM)
-            {
-               if (tcpQuarantines.size() + activeTcpLeases >= maximumTcpQuarantines)
-               {
-                  errno = EADDRNOTAVAIL;
-                  return {AcquireStatus::exhausted};
-               }
-               tcpQuarantines.emplace(tuple, timeSource.now() + tcpQuarantineDuration);
-            }
+            return {AcquireStatus::systemFailure};
+         }
+         if (bindStatus == BindStatus::unavailable)
+         {
             continue;
          }
-         leasesByFd.emplace(fd, Lease {tuple});
-         activeTuples.emplace(tuple);
-         activeTcpLeases += socketType == SOCK_STREAM ? 1 : 0;
-         cursor = (index + 1) % endpointCount;
+         recentTcpCloses.erase(candidate.tuple);
+         leasesByFd.emplace(fd, Lease {candidate.tuple});
+         activeTuples.emplace(candidate.tuple);
+         cursor = (candidate.index + 1) % endpointCount;
          return {AcquireStatus::bound, endpoint};
       }
       errno = EADDRNOTAVAIL;
@@ -502,10 +512,9 @@ public:
       }
       const Tuple tuple = lease->second.tuple;
       activeTuples.erase(tuple);
-      if (tuple.socketType == SOCK_STREAM)
+      if (tuple.socketType == SOCK_STREAM && recentTcpCloses.size() < maximumRecentTcpCloses)
       {
-         tcpQuarantines.emplace(tuple, timeSource.now() + tcpQuarantineDuration);
-         --activeTcpLeases;
+         recentTcpCloses.insert_or_assign(tuple, timeSource.now() + tcpTimeWaitDuration);
       }
       leasesByFd.erase(lease);
       return true;

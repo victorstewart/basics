@@ -290,7 +290,7 @@ private:
       return true;
    }
 
-   void start(int family = AF_INET)
+   void start(int family = AF_INET, uint32_t host = INADDR_LOOPBACK, uint16_t port = 0)
    {
       listener = socket(family, SOCK_STREAM | SOCK_CLOEXEC, 0);
       if (listener < 0)
@@ -313,7 +313,8 @@ private:
       {
          sockaddr_in address = {};
          address.sin_family = AF_INET;
-         address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+         address.sin_addr.s_addr = htonl(host);
+         address.sin_port = htons(port);
          std::memcpy(&storage, &address, sizeof(address));
          length = sizeof(address);
       }
@@ -414,6 +415,12 @@ public:
          expectedConnections(connections)
    {
       start(listenFamily);
+   }
+
+   HttpFixture(const String& responseBody, in_addr_t host, uint16_t port, std::nullptr_t)
+       : body(responseBody)
+   {
+      start(AF_INET, host, port);
    }
 
    explicit HttpFixture(HttpResponse response)
@@ -1268,12 +1275,15 @@ static MultiCurlClient::Config singleLoopbackPortConfig(TestSuite& suite)
 // the address, and the request only when no later address works.
 static void testBindFailureFallsThroughToTheNextAddress(TestSuite& suite)
 {
-   HttpFixture server("bound", 0);
-   EXPECT_TRUE(suite, server.ready());
-   SequenceDnsClient resolver({SequenceDnsClient::makeAnswer({"127.0.0.2"}, 30),
-                               SequenceDnsClient::makeAnswer({"127.0.0.2", "127.0.0.1"}, 30),
-                               SequenceDnsClient::makeAnswer({"127.0.0.2"}, 30)});
+   HttpFixture holder("held", 400);
+   HttpFixture server("bound", INADDR_LOOPBACK + 1, holder.port(), nullptr);
+   EXPECT_TRUE(suite, holder.ready() && server.ready());
+   SequenceDnsClient resolver({SequenceDnsClient::makeAnswer({"127.0.0.1"}, 30),
+                               SequenceDnsClient::makeAnswer({"127.0.0.3"}, 30),
+                               SequenceDnsClient::makeAnswer({"127.0.0.1", "127.0.0.2"}, 30),
+                               SequenceDnsClient::makeAnswer({"127.0.0.1"}, 30)});
    Vector<MultiCurlClient::Request> requests;
+   requests.push_back(plainRequest("held.test", server.port()));
    requests.push_back(plainRequest("refused.test", server.port()));
    requests.push_back(plainRequest("fallback.test", server.port()));
    requests.push_back(plainRequest("exhausted.test", server.port()));

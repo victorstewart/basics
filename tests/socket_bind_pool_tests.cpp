@@ -168,33 +168,87 @@ static void testRemoteTupleConcurrencyAndFdReuse(TestSuite& suite)
    close(reused);
 }
 
-static void testTcpQuarantineAndUdpReuse(TestSuite& suite)
+static int acquireTcp(LocalSocketBindPool& pool, const sockaddr_in& remote, uint16_t *localPort = nullptr)
+{
+   const int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+   const auto acquired = pool.acquireAndBind(fd, reinterpret_cast<const sockaddr *>(&remote), sizeof(remote), SOCK_STREAM);
+   if (!acquired)
+   {
+      close(fd);
+      return -1;
+   }
+   if (localPort)
+   {
+      *localPort = ntohs(reinterpret_cast<const sockaddr_in *>(&acquired.endpoint->address)->sin_port);
+   }
+   return fd;
+}
+
+// The kernel holds a tuple only for the side that closed first, so a peer's
+// close must not cost the only local port.
+static void testReconnectAfterPeerClose(TestSuite& suite)
+{
+   const int listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+   sockaddr_in remote = loopback(0);
+   socklen_t length = sizeof(remote);
+   EXPECT_TRUE(suite, bind(listener, reinterpret_cast<const sockaddr *>(&remote), length) == 0 &&
+                          listen(listener, 1) == 0 &&
+                          getsockname(listener, reinterpret_cast<sockaddr *>(&remote), &length) == 0);
+   LocalSocketBindPool pool(oneEndpoint(reserveTcpPort()));
+   for (size_t attempt = 0; attempt < 3; ++attempt)
+   {
+      const int fd = acquireTcp(pool, remote);
+      EXPECT_TRUE(suite, fd >= 0);
+      if (fd < 0)
+      {
+         break;
+      }
+      EXPECT_EQ(suite, connect(fd, reinterpret_cast<const sockaddr *>(&remote), sizeof(remote)), 0);
+      close(accept4(listener, nullptr, nullptr, SOCK_CLOEXEC));
+      uint8_t byte;
+      EXPECT_EQ(suite, recv(fd, &byte, sizeof(byte), 0), ssize_t(0));
+      EXPECT_TRUE(suite, pool.release(fd));
+      close(fd);
+   }
+   close(listener);
+}
+
+static void testRecentlyClosedTupleIsTheLastChoice(TestSuite& suite)
+{
+   const ReservedTcpPorts ports = reserveTcpPorts();
+   LocalSocketBindSet binds = oneEndpoint(ports.first);
+   const sockaddr_in second = loopback(ports.second);
+   EXPECT_TRUE(suite, binds.add(reinterpret_cast<const sockaddr *>(&second), sizeof(second)));
+   TestClock clock;
+   LocalSocketBindPool pool(std::move(binds), {&clock, TestClock::read});
+   const sockaddr_in remote = loopback(443);
+   const sockaddr_in other = loopback(8443);
+   uint16_t used[4] = {};
+   const auto cycle = [&](const sockaddr_in& peer, uint16_t& port)
+   {
+      const int fd = acquireTcp(pool, peer, &port);
+      EXPECT_TRUE(suite, fd >= 0 && pool.release(fd));
+      close(fd);
+   };
+   cycle(remote, used[0]);
+   cycle(other, used[1]);
+   // Rotation returns to the first port, but it was just closed to this peer.
+   clock.now += std::chrono::seconds(1);
+   cycle(remote, used[2]);
+   EXPECT_EQ(suite, used[0], ports.first);
+   EXPECT_EQ(suite, used[1], ports.second);
+   EXPECT_EQ(suite, used[2], ports.second);
+   // With both recently closed, the longer closed one is tried again.
+   clock.now += std::chrono::seconds(1);
+   cycle(remote, used[3]);
+   EXPECT_EQ(suite, used[3], ports.first);
+}
+
+static void testUdpReuse(TestSuite& suite)
 {
    const uint16_t port = reserveTcpPort();
-   TestClock clock;
-   LocalSocketBindPool pool(oneEndpoint(port), {&clock, TestClock::read});
    const sockaddr_in remote = loopback(53);
-   int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-   EXPECT_TRUE(suite, bool(pool.acquireAndBind(fd,
-                                         reinterpret_cast<const sockaddr *>(&remote),
-                                         sizeof(remote),
-                                         SOCK_STREAM)));
-   EXPECT_TRUE(suite, pool.release(fd));
-   close(fd);
-   fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-   EXPECT_TRUE(suite, pool.acquireAndBind(fd,
-                                         reinterpret_cast<const sockaddr *>(&remote),
-                                         sizeof(remote),
-                                         SOCK_STREAM).status ==
-                          LocalSocketBindPool::AcquireStatus::exhausted);
-   clock.now += LocalSocketBindPool::tcpQuarantineDuration;
-   EXPECT_TRUE(suite, bool(pool.acquireAndBind(fd,
-                                         reinterpret_cast<const sockaddr *>(&remote),
-                                         sizeof(remote),
-                                         SOCK_STREAM)));
-   pool.release(fd);
-   close(fd);
-
+   int fd = -1;
    LocalSocketBindPool udpPool(oneEndpoint(port));
    fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
    EXPECT_TRUE(suite, bool(udpPool.acquireAndBind(fd,
@@ -212,28 +266,17 @@ static void testTcpQuarantineAndUdpReuse(TestSuite& suite)
    close(fd);
 }
 
-static void testBoundedTcpQuarantine(TestSuite& suite)
+static void testRecentCloseHistoryIsBounded(TestSuite& suite)
 {
    LocalSocketBindPool pool(oneEndpoint(reserveTcpPort()));
-   for (size_t index = 0; index < LocalSocketBindPool::maximumTcpQuarantines; ++index)
+   bool bound = true;
+   for (size_t index = 0; index <= LocalSocketBindPool::maximumRecentTcpCloses; ++index)
    {
-      const sockaddr_in remote = loopback(uint16_t(10000 + index));
-      const int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-      EXPECT_TRUE(suite, bool(pool.acquireAndBind(fd,
-                                            reinterpret_cast<const sockaddr *>(&remote),
-                                            sizeof(remote),
-                                            SOCK_STREAM)));
-      EXPECT_TRUE(suite, pool.release(fd));
+      const int fd = acquireTcp(pool, loopback(uint16_t(10000 + index)));
+      bound = bound && fd >= 0 && pool.release(fd);
       close(fd);
    }
-   const sockaddr_in remote = loopback(20000);
-   const int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-   EXPECT_TRUE(suite, pool.acquireAndBind(fd,
-                                         reinterpret_cast<const sockaddr *>(&remote),
-                                         sizeof(remote),
-                                         SOCK_STREAM).status ==
-                          LocalSocketBindPool::AcquireStatus::exhausted);
-   close(fd);
+   EXPECT_TRUE(suite, bound);
 }
 
 } // namespace
@@ -244,7 +287,9 @@ int main()
    testSetContract(suite);
    testTupleCapacityAndProtocolReuse(suite);
    testRemoteTupleConcurrencyAndFdReuse(suite);
-   testTcpQuarantineAndUdpReuse(suite);
-   testBoundedTcpQuarantine(suite);
+   testReconnectAfterPeerClose(suite);
+   testRecentlyClosedTupleIsTheLastChoice(suite);
+   testUdpReuse(suite);
+   testRecentCloseHistoryIsBounded(suite);
    return suite.finish("Local socket bind pool");
 }
