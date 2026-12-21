@@ -1284,13 +1284,29 @@ static void testBindFailureFallsThroughToTheNextAddress(TestSuite& suite)
    uint32_t exhausted = 0;
    for (const MultiCurlClient::Result& result : results)
    {
-      succeeded += result.succeeded() && result.body == "bound"_ctv;
-      refused += result.status == MultiCurlClient::Status::transportFailure;
-      exhausted += result.status == MultiCurlClient::Status::overloaded;
+      succeeded += result.succeeded() && result.body == "bound"_ctv && result.requestMayHaveBeenSent;
+      refused += result.status == MultiCurlClient::Status::transportFailure &&
+                 !result.requestMayHaveBeenSent;
+      exhausted += result.status == MultiCurlClient::Status::overloaded &&
+                   !result.requestMayHaveBeenSent;
    }
    EXPECT_EQ(suite, succeeded, uint32_t(1));
    EXPECT_EQ(suite, refused, uint32_t(1));
    EXPECT_EQ(suite, exhausted, uint32_t(1));
+}
+
+static void testRequestSentIsReportedWithTheFailure(TestSuite& suite)
+{
+   HttpFixture slow("late", 400);
+   EXPECT_TRUE(suite, slow.ready());
+   SequenceDnsClient resolver({SequenceDnsClient::makeAnswer({"127.0.0.1"}, 30)});
+   Vector<MultiCurlClient::Request> requests;
+   requests.push_back(plainRequest("slow.test", slow.port()));
+   requests.back().firstByteTimeout = std::chrono::milliseconds(100);
+   Vector<MultiCurlClient::Result> results = runCurlBatch(suite, resolver, {}, std::move(requests));
+   EXPECT_TRUE(suite, results.size() == 1 &&
+                          results[0].status == MultiCurlClient::Status::deadlineExceeded &&
+                          results[0].requestMayHaveBeenSent);
 }
 
 // Concurrent HTTP/2 requests share the only local port, and a rotated DNS
@@ -2031,6 +2047,7 @@ int main()
    testIpv6LiteralCanonicalizationAndPolicy(suite);
    testRealHappyEyeballsFamilyFallback(suite);
    testBindFailureFallsThroughToTheNextAddress(suite);
+   testRequestSentIsReportedWithTheFailure(suite);
    testHttp2SharesOneLocalPort(suite);
    testQueuedPinExpiryReresolves(suite);
    testStructuredAuthorityAndReusableLocalBinds(suite);

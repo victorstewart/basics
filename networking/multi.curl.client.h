@@ -232,6 +232,9 @@ public:
       String body;
       uint32_t resolvedTtlSeconds = 0;
       bool bodyTruncated = false;
+      // Set once a connection was ready to carry the request. Until then a
+      // failure proves the peer never saw it; afterwards it may have acted.
+      bool requestMayHaveBeenSent = false;
 
       bool succeeded(void) const
       {
@@ -861,6 +864,7 @@ private:
       {
          transfer.pinAdmitted = true;
       }
+      transfer.result.requestMayHaveBeenSent = true;
       return CURL_PREREQFUNC_OK;
    }
 
@@ -1273,7 +1277,9 @@ private:
          transfer.resolveRules = nullptr;
       }
       transfer.approvedAddresses.clear();
+      const bool requestMayHaveBeenSent = transfer.result.requestMayHaveBeenSent;
       transfer.result = Result {};
+      transfer.result.requestMayHaveBeenSent = requestMayHaveBeenSent;
       transfer.bindFailure = Status::success;
       transfer.firstByteSeen = false;
       transfer.lastActivity = Clock::now();
