@@ -289,6 +289,65 @@ static void testFixedBufferSerializeStaysInBounds(TestSuite& suite)
   EXPECT_STRING_EQ(suite, decoded, source);
 }
 
+// Counts the elements that decoding constructs.
+struct CountedElement {
+
+  static inline uint64_t constructed = 0;
+  uint32_t value = 0;
+
+  CountedElement()
+  {
+    ++constructed;
+  }
+};
+
+struct CountedList {
+
+  Vector<CountedElement> elements;
+};
+
+template <typename S>
+static void serialize(S& serializer, CountedElement& element)
+{
+  serializer.value4b(element.value);
+}
+
+template <typename S>
+static void serialize(S& serializer, CountedList& list)
+{
+  serializer.container(list.elements, UINT32_MAX);
+}
+
+static void testImpossibleCountsFailBeforeAllocating(TestSuite& suite)
+{
+  // Counts of 2^17 and 2^20 followed by four bytes of data.
+  const uint8_t inputs[][8] = {{0xC0, 0x02, 0x00, 0x00, 1, 2, 3, 4}, {0xC0, 0x10, 0x00, 0x00, 1, 2, 3, 4}};
+  for (const auto& input : inputs)
+  {
+    CountedElement::constructed = 0;
+    CountedList list;
+    EXPECT_FALSE(suite, BitseryEngine::deserializeSafe(input, input + sizeof(input), list));
+    EXPECT_EQ(suite, list.elements.size(), uint64_t(0));
+    EXPECT_EQ(suite, CountedElement::constructed, uint64_t(0));
+
+    String text;
+    EXPECT_FALSE(suite, BitseryEngine::deserializeSafe(input, input + sizeof(input), text));
+    EXPECT_TRUE(suite, text.tentativeCapacity() < 1024);
+
+    bytell_hash_map<uint32_t, CountedElement> map;
+    EXPECT_FALSE(suite, BitseryEngine::deserializeSafe(input, input + sizeof(input), map));
+    bytell_hash_set<uint32_t> set;
+    EXPECT_FALSE(suite, BitseryEngine::deserializeSafe(input, input + sizeof(input), set));
+    EXPECT_EQ(suite, CountedElement::constructed, uint64_t(0));
+  }
+
+  // One byte for each element is the smallest encoding and stays accepted.
+  const uint8_t bytes[] = {3, 'a', 'b', 'c'};
+  String text;
+  EXPECT_TRUE(suite, BitseryEngine::deserializeSafe(bytes, bytes + sizeof(bytes), text));
+  EXPECT_STRING_EQ(suite, text, String("abc"));
+}
+
 int main()
 {
   TestSuite suite;
@@ -302,6 +361,7 @@ int main()
   testBytellHashMapRoundTripAndFailures(suite);
   testBytellHashSetRoundTripAndFailures(suite);
   testBytellHashSubvectorRoundTripAndFailures(suite);
+  testImpossibleCountsFailBeforeAllocating(suite);
 
   return suite.finish("bitsery tests");
 }

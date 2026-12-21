@@ -356,6 +356,34 @@ struct FastConfig {
   constexpr static bool CheckDataErrors = false;
 };
 
+// Every container, text and map reads its element count here before it
+// allocates. A checked reader takes untrusted bytes, so a count above the bytes
+// that remain fails the decode: each element is encoded in at least one byte.
+template <>
+inline void bitsery::details::readSize<bitsery::InputBufferAdapter<String, SafeConfig>, true>(
+    bitsery::InputBufferAdapter<String, SafeConfig>& reader, size_t& size, size_t maxSize, std::integral_constant<bool, true>)
+{
+  readSize(reader, size, maxSize, std::integral_constant<bool, false> {});
+  if (size > maxSize)
+  {
+    reader.error(bitsery::ReaderError::InvalidData);
+  }
+  else if (reader.error() == bitsery::ReaderError::NoError)
+  {
+    // Seeking past the last element is the reader's own bounds check.
+    const size_t position = reader.currentReadPos();
+    reader.currentReadPos(position + size);
+    if (reader.error() == bitsery::ReaderError::NoError)
+    {
+      reader.currentReadPos(position);
+    }
+  }
+  if (reader.error() != bitsery::ReaderError::NoError)
+  {
+    size = 0;
+  }
+}
+
 using bitsery::ext::InheritanceContext;
 using bitsery::ext::PointerLinkingContext;
 using bitsery::ext::PolymorphicClassesList;
