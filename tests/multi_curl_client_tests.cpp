@@ -1104,6 +1104,220 @@ static void testRealHappyEyeballsFamilyFallback(TestSuite& suite)
    }
 }
 
+// Answers every HTTP/2 prior-knowledge request with 200 on one accepted
+// connection at a time.
+class Http2Fixture
+{
+private:
+
+   int listener = -1;
+   uint16_t boundPort = 0;
+   std::atomic<bool> stopping = false;
+   std::atomic<uint32_t> connections = 0;
+   std::atomic<uint32_t> requests = 0;
+   std::thread worker;
+
+   bool readExact(int fd, uint8_t *output, size_t bytes)
+   {
+      size_t received = 0;
+      while (received < bytes && !stopping.load(std::memory_order_relaxed))
+      {
+         pollfd descriptor {.fd = fd, .events = POLLIN, .revents = 0};
+         if (poll(&descriptor, 1, 25) <= 0)
+         {
+            continue;
+         }
+         const ssize_t count = recv(fd, output + received, bytes - received, 0);
+         if (count <= 0)
+         {
+            return false;
+         }
+         received += size_t(count);
+      }
+      return received == bytes;
+   }
+
+   static void sendFrame(int fd, uint8_t type, uint8_t flags, const uint8_t *stream,
+                         const uint8_t *payload, uint8_t payloadBytes)
+   {
+      uint8_t frame[64] = {0, 0, payloadBytes, type, flags};
+      std::memcpy(frame + 5, stream, 4);
+      if (payloadBytes != 0)
+      {
+         std::memcpy(frame + 9, payload, payloadBytes);
+      }
+      (void)send(fd, frame, size_t(9) + payloadBytes, MSG_NOSIGNAL);
+   }
+
+   void serve(int fd)
+   {
+      static constexpr uint8_t control[4] = {};
+      static constexpr uint8_t status200[] = {0x88};
+      uint8_t input[16 * 1024];
+      if (!readExact(fd, input, 24))
+      {
+         return;
+      }
+      sendFrame(fd, 4, 0, control, nullptr, 0);
+      uint8_t header[9];
+      while (readExact(fd, header, sizeof(header)))
+      {
+         const size_t bytes = size_t(header[0]) << 16 | size_t(header[1]) << 8 | header[2];
+         if (bytes > sizeof(input) || !readExact(fd, input, bytes))
+         {
+            return;
+         }
+         if (header[3] == 4 && (header[4] & 1) == 0)
+         {
+            sendFrame(fd, 4, 1, control, nullptr, 0);
+         }
+         else if (header[3] == 1)
+         {
+            requests.fetch_add(1, std::memory_order_relaxed);
+            sendFrame(fd, 1, 0x05, header + 5, status200, sizeof(status200));
+         }
+      }
+   }
+
+public:
+
+   Http2Fixture(void)
+   {
+      listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+      sockaddr_in address = {};
+      address.sin_family = AF_INET;
+      address.sin_addr.s_addr = htonl(INADDR_ANY);
+      socklen_t length = sizeof(address);
+      if (listener < 0 ||
+          bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0 ||
+          listen(listener, 8) != 0 ||
+          getsockname(listener, reinterpret_cast<sockaddr *>(&address), &length) != 0)
+      {
+         return;
+      }
+      boundPort = ntohs(address.sin_port);
+      worker = std::thread([this]
+      {
+         while (!stopping.load(std::memory_order_relaxed))
+         {
+            pollfd descriptor {.fd = listener, .events = POLLIN, .revents = 0};
+            const int fd = poll(&descriptor, 1, 25) > 0
+                               ? accept4(listener, nullptr, nullptr, SOCK_CLOEXEC)
+                               : -1;
+            if (fd >= 0)
+            {
+               connections.fetch_add(1, std::memory_order_relaxed);
+               serve(fd);
+               close(fd);
+            }
+         }
+      });
+   }
+
+   ~Http2Fixture()
+   {
+      stopping.store(true, std::memory_order_relaxed);
+      if (worker.joinable())
+      {
+         worker.join();
+      }
+      if (listener >= 0)
+      {
+         close(listener);
+      }
+   }
+
+   uint16_t port(void) const
+   {
+      return boundPort;
+   }
+
+   uint32_t connectionCount(void) const
+   {
+      return connections.load(std::memory_order_relaxed);
+   }
+
+   uint32_t requestCount(void) const
+   {
+      return requests.load(std::memory_order_relaxed);
+   }
+};
+
+static MultiCurlClient::Config singleLoopbackPortConfig(TestSuite& suite)
+{
+   MultiCurlClient::Config config;
+   const int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+   const int enabled = 1;
+   (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled));
+   sockaddr_in local = {};
+   local.sin_family = AF_INET;
+   local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+   socklen_t length = sizeof(local);
+   EXPECT_TRUE(suite, fd >= 0 &&
+                          bind(fd, reinterpret_cast<sockaddr *>(&local), sizeof(local)) == 0 &&
+                          getsockname(fd, reinterpret_cast<sockaddr *>(&local), &length) == 0 &&
+                          config.localBinds.add(reinterpret_cast<sockaddr *>(&local), sizeof(local)));
+   if (fd >= 0)
+   {
+      close(fd);
+   }
+   return config;
+}
+
+// One local port cannot be bound twice toward one remote address. That fails
+// the address, and the request only when no later address works.
+static void testBindFailureFallsThroughToTheNextAddress(TestSuite& suite)
+{
+   HttpFixture server("bound", 0);
+   EXPECT_TRUE(suite, server.ready());
+   SequenceDnsClient resolver({SequenceDnsClient::makeAnswer({"127.0.0.2"}, 30),
+                               SequenceDnsClient::makeAnswer({"127.0.0.2", "127.0.0.1"}, 30),
+                               SequenceDnsClient::makeAnswer({"127.0.0.2"}, 30)});
+   Vector<MultiCurlClient::Request> requests;
+   requests.push_back(plainRequest("refused.test", server.port()));
+   requests.push_back(plainRequest("fallback.test", server.port()));
+   requests.push_back(plainRequest("exhausted.test", server.port()));
+   Vector<MultiCurlClient::Result> results = runCurlBatch(
+       suite, resolver, singleLoopbackPortConfig(suite), std::move(requests));
+   uint32_t succeeded = 0;
+   uint32_t refused = 0;
+   uint32_t exhausted = 0;
+   for (const MultiCurlClient::Result& result : results)
+   {
+      succeeded += result.succeeded() && result.body == "bound"_ctv;
+      refused += result.status == MultiCurlClient::Status::transportFailure;
+      exhausted += result.status == MultiCurlClient::Status::overloaded;
+   }
+   EXPECT_EQ(suite, succeeded, uint32_t(1));
+   EXPECT_EQ(suite, refused, uint32_t(1));
+   EXPECT_EQ(suite, exhausted, uint32_t(1));
+}
+
+// Concurrent HTTP/2 requests share the only local port, and a rotated DNS
+// answer does not give up the connection that holds it.
+static void testHttp2SharesOneLocalPort(TestSuite& suite)
+{
+   Http2Fixture server;
+   EXPECT_TRUE(suite, server.port() != 0);
+   SequenceDnsClient resolver({SequenceDnsClient::makeAnswer({"127.0.0.1", "127.0.0.2"}, 30),
+                               SequenceDnsClient::makeAnswer({"127.0.0.2", "127.0.0.1"}, 30)});
+   Vector<MultiCurlClient::Request> requests;
+   for (size_t index = 0; index < 4; ++index)
+   {
+      requests.push_back(plainRequest("shared.test", server.port()));
+      requests.back().httpPolicy = MultiCurlClient::HttpPolicy::requireHttp2;
+   }
+   Vector<MultiCurlClient::Result> results = runCurlBatch(
+       suite, resolver, singleLoopbackPortConfig(suite), std::move(requests));
+   for (const MultiCurlClient::Result& result : results)
+   {
+      EXPECT_EQ(suite, int(result.status), int(MultiCurlClient::Status::success));
+      EXPECT_EQ(suite, result.statusCode, 200L);
+   }
+   EXPECT_EQ(suite, server.connectionCount(), uint32_t(1));
+   EXPECT_EQ(suite, server.requestCount(), uint32_t(4));
+}
+
 struct LiteralPolicyCapture
 {
    String host;
@@ -1816,6 +2030,8 @@ int main()
    testOptInResponsePrefixKeepsErrorsStrict(suite);
    testIpv6LiteralCanonicalizationAndPolicy(suite);
    testRealHappyEyeballsFamilyFallback(suite);
+   testBindFailureFallsThroughToTheNextAddress(suite);
+   testHttp2SharesOneLocalPort(suite);
    testQueuedPinExpiryReresolves(suite);
    testStructuredAuthorityAndReusableLocalBinds(suite);
    return suite.finish("MultiCurlClient");

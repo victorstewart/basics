@@ -307,6 +307,9 @@ private:
       uint8_t pinRefreshes = 0;
       bool addedToMulti = false;
       Status forcedStatus = Status::success;
+      // Why the last address could not be bound. curl goes on to the next
+      // address, so this explains the result only if curl cannot connect.
+      Status bindFailure = Status::success;
 
       ~Transfer()
       {
@@ -719,10 +722,11 @@ private:
                                                      socketType);
          if (!acquisition)
          {
-            transfer.forcedStatus = statusForBindFailure(acquisition.status);
+            transfer.bindFailure = statusForBindFailure(acquisition.status);
             close(fd);
             return CURL_SOCKET_BAD;
          }
+         transfer.bindFailure = Status::success;
       }
       if (transfer.zeroTtlAdmissionOpen)
       {
@@ -1270,6 +1274,7 @@ private:
       }
       transfer.approvedAddresses.clear();
       transfer.result = Result {};
+      transfer.bindFailure = Status::success;
       transfer.firstByteSeen = false;
       transfer.lastActivity = Clock::now();
       transfer.pinExpired = false;
@@ -1661,6 +1666,11 @@ private:
                                          ? CURL_HTTP_VERSION_1_1
                                          : CURL_HTTP_VERSION_2TLS;
       code = code == CURLE_OK ? curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, httpVersion) : code;
+      // Share a connection that is still being set up instead of opening
+      // another, which a client with few local ports may be unable to bind.
+      code = code == CURLE_OK ? curl_easy_setopt(easy, CURLOPT_PIPEWAIT,
+                                                 transfer.request.httpPolicy == HttpPolicy::requireHttp1
+                                                     ? 0L : 1L) : code;
 
       const TimePoint now = Clock::now();
       if (transfer.overallDeadline <= now)
@@ -1832,7 +1842,19 @@ private:
       origin.append(transfer.host);
       origin.append('\0');
       origin.append(transfer.service);
-      String connectionPins = rule;
+      // A resolver that only rotates its answer has not changed the pins, so
+      // keep the connection and the local port it holds.
+      Vector<AsyncDnsResolver::Address> pinned = transfer.approvedAddresses;
+      std::sort(pinned.begin(), pinned.end(), [](const auto& left, const auto& right)
+      {
+         return std::memcmp(&left.storage, &right.storage, sizeof(left.storage)) < 0;
+      });
+      String connectionPins;
+      for (const AsyncDnsResolver::Address& address : pinned)
+      {
+         (void)appendResolveAddress(connectionPins, address);
+         connectionPins.append(',');
+      }
       connectionPins.append('\0');
       connectionPins.append(transfer.request.authority.empty()
                                 ? transfer.host
@@ -2094,7 +2116,9 @@ private:
       }
       else if (requestedStatus == Status::success && curlCode != CURLE_OK)
       {
-         finalStatus = curlCode == CURLE_OPERATION_TIMEDOUT
+         finalStatus = curlCode == CURLE_COULDNT_CONNECT && transfer->bindFailure != Status::success
+                           ? transfer->bindFailure
+                           : curlCode == CURLE_OPERATION_TIMEDOUT
                            ? Status::deadlineExceeded
                            : curlCode == CURLE_FILESIZE_EXCEEDED
                                  ? Status::responseTooLarge
