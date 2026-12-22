@@ -367,10 +367,12 @@ inline void DigitGen(const DiyFp& W, const DiyFp& Mp, uint64_t delta, char *buff
   }
 
   // kappa = 0
+  uint64_t unit = 1; // 10^-kappa; it passes kPow10's last entry
   for (;;)
   {
     p2 *= 10;
     delta *= 10;
+    unit *= 10;
     char d = static_cast<char>(p2 >> -one.e);
     if (d || *len)
     {
@@ -381,7 +383,7 @@ inline void DigitGen(const DiyFp& W, const DiyFp& Mp, uint64_t delta, char *buff
     if (p2 < delta)
     {
       *K += kappa;
-      GrisuRound(buffer, *len, delta, p2, one.f, wp_w.f * kPow10[-kappa]);
+      GrisuRound(buffer, *len, delta, p2, one.f, wp_w.f * unit);
       return;
     }
   }
