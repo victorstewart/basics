@@ -1,6 +1,6 @@
 // Copyright 2026 Victor Stewart
 // SPDX-License-Identifier: Apache-2.0
-#include "tests/test_support.h"
+#include "tests/tls_support.h"
 
 #include <networking/async.dns.cares.h>
 #include <networking/multi.curl.client.h>
@@ -1250,6 +1250,218 @@ public:
    }
 };
 
+// Completes or refuses each TLS handshake and never answers a request.
+class TlsRefusalFixture
+{
+public:
+
+   enum class Mode : uint8_t
+   {
+      refuseClient,
+      closeNotify,
+      disconnect
+   };
+
+private:
+
+   SSL_CTX *context = nullptr;
+   int listener = -1;
+   uint16_t boundPort = 0;
+   Mode mode;
+   int verifyError;
+   std::atomic<bool> stopping = false;
+   std::atomic<uint32_t> handshakes = 0;
+   std::thread worker;
+
+   static int refuse(X509_STORE_CTX *store, void *error)
+   {
+      X509_STORE_CTX_set_error(store, *static_cast<int *>(error));
+      return 0;
+   }
+
+   static int selectHttp2(SSL *, const unsigned char **output, unsigned char *outputBytes,
+                          const unsigned char *, unsigned int, void *)
+   {
+      *output = reinterpret_cast<const unsigned char *>("h2");
+      *outputBytes = 2;
+      return SSL_TLSEXT_ERR_OK;
+   }
+
+   void serve(int fd)
+   {
+      timeval timeout {.tv_sec = 2, .tv_usec = 0};
+      (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+      SSL *ssl = SSL_new(context);
+      SSL_set_fd(ssl, fd);
+      if (SSL_accept(ssl) == 1)
+      {
+         handshakes.fetch_add(1, std::memory_order_relaxed);
+         if (mode == Mode::closeNotify)
+         {
+            (void)SSL_shutdown(ssl);
+         }
+      }
+      // Drain, so that a reset cannot overtake what was sent.
+      (void)shutdown(fd, SHUT_WR);
+      uint8_t input[4096];
+      while (recv(fd, input, sizeof(input), 0) > 0)
+      {
+      }
+      SSL_free(ssl);
+      ERR_clear_error();
+   }
+
+public:
+
+   const int tlsVersion;
+
+   TlsRefusalFixture(Mode requestedMode, int version, int refusal = X509_V_OK)
+       : mode(requestedMode), verifyError(refusal), tlsVersion(version)
+   {
+      context = SSL_CTX_new(TLS_server_method());
+      listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+      sockaddr_in address = {};
+      address.sin_family = AF_INET;
+      address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      socklen_t length = sizeof(address);
+      if (context == nullptr || listener < 0 ||
+          SSL_CTX_use_certificate_file(context, tls_test_support::fixturePath("peer-a.cert.pem").c_str(), SSL_FILETYPE_PEM) != 1 ||
+          SSL_CTX_use_PrivateKey_file(context, tls_test_support::fixturePath("peer-a.key.pem").c_str(), SSL_FILETYPE_PEM) != 1 ||
+          SSL_CTX_set_min_proto_version(context, tlsVersion) != 1 ||
+          SSL_CTX_set_max_proto_version(context, tlsVersion) != 1 ||
+          bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0 ||
+          listen(listener, 16) != 0 ||
+          getsockname(listener, reinterpret_cast<sockaddr *>(&address), &length) != 0)
+      {
+         return;
+      }
+      SSL_CTX_set_alpn_select_cb(context, selectHttp2, nullptr);
+      if (mode == Mode::disconnect)
+      {
+         // TLS 1.2 sends an unrecognized_name warning.
+         SSL_CTX_set_tlsext_servername_callback(context, +[](SSL *, int *, void *) { return SSL_TLSEXT_ERR_ALERT_WARNING; });
+      }
+      if (mode == Mode::refuseClient)
+      {
+         SSL_CTX_set_verify(context, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
+         SSL_CTX_set_cert_verify_callback(context, refuse, &verifyError);
+      }
+      boundPort = ntohs(address.sin_port);
+      worker = std::thread([this]
+      {
+         while (!stopping.load(std::memory_order_relaxed))
+         {
+            pollfd descriptor {.fd = listener, .events = POLLIN, .revents = 0};
+            const int fd = poll(&descriptor, 1, 25) > 0
+                               ? accept4(listener, nullptr, nullptr, SOCK_CLOEXEC)
+                               : -1;
+            if (fd >= 0)
+            {
+               serve(fd);
+               close(fd);
+            }
+         }
+      });
+   }
+
+   ~TlsRefusalFixture()
+   {
+      stopping.store(true, std::memory_order_relaxed);
+      if (worker.joinable())
+      {
+         worker.join();
+      }
+      if (listener >= 0)
+      {
+         close(listener);
+      }
+      SSL_CTX_free(context);
+   }
+
+   uint16_t port(void) const
+   {
+      return boundPort;
+   }
+
+   uint32_t handshakeCount(void) const
+   {
+      return handshakes.load(std::memory_order_relaxed);
+   }
+};
+
+static MultiCurlClient::Request clientCertificateRequest(uint16_t port, bool withCertificate = true, bool trusted = true)
+{
+   MultiCurlClient::Request request = plainRequest("localhost", port);
+   request.url.assign("https://localhost"_ctv);
+   String service;
+   service.snprintf<":{itoa}/"_ctv>(uint64_t(port));
+   request.url.append(service);
+   request.requireTls = true;
+   request.httpPolicy = MultiCurlClient::HttpPolicy::requireHttp2;
+   if (trusted)
+   {
+      request.caSource = MultiCurlClient::CaSource::file;
+      request.caFile.assign(tls_test_support::fixturePath("ca.cert.pem").c_str());
+   }
+   if (withCertificate)
+   {
+      request.clientCertificateFile.assign(tls_test_support::fixturePath("peer-b.cert.pem").c_str());
+      request.clientKeyFile.assign(tls_test_support::fixturePath("peer-b.key.pem").c_str());
+   }
+   return request;
+}
+
+static void expectPeerAlert(TestSuite& suite, const TlsRefusalFixture& server, uint8_t alert,
+                            size_t count = 1, bool withCertificate = true, bool trusted = true)
+{
+   EXPECT_TRUE(suite, server.port() != 0);
+   SequenceDnsClient resolver({SequenceDnsClient::makeAnswer({"127.0.0.1"}, 30)});
+   Vector<MultiCurlClient::Request> requests;
+   for (size_t index = 0; index < count; ++index)
+   {
+      requests.push_back(clientCertificateRequest(server.port(), withCertificate, trusted));
+   }
+   Vector<MultiCurlClient::Result> results = runCurlBatch(suite, resolver, {}, std::move(requests));
+   EXPECT_EQ(suite, results.size(), count);
+   for (const MultiCurlClient::Result& result : results)
+   {
+      EXPECT_EQ(suite, int(result.status), int(MultiCurlClient::Status::transportFailure));
+      EXPECT_EQ(suite, int(result.peerTlsAlert), int(alert));
+      EXPECT_EQ(suite, result.curlCode == CURLE_PEER_FAILED_VERIFICATION && alert == 0, !trusted);
+      // Under TLS 1.3 the client has verified the server by then.
+      EXPECT_EQ(suite, result.requestMayHaveBeenSent, trusted && (alert == 0 || server.tlsVersion == TLS1_3_VERSION));
+   }
+}
+
+// A server's refusal of our certificate arrives inside the TLS 1.2 handshake,
+// but after the TLS 1.3 one, when concurrent requests already share it.
+static void testPeerTlsAlertIsReported(TestSuite& suite)
+{
+   using Mode = TlsRefusalFixture::Mode;
+   for (int version : {TLS1_2_VERSION, TLS1_3_VERSION})
+   {
+      const bool tls13 = version == TLS1_3_VERSION;
+      expectPeerAlert(suite, TlsRefusalFixture(Mode::refuseClient, version, X509_V_ERR_CERT_REVOKED),
+                      SSL_AD_CERTIFICATE_REVOKED, 4);
+      expectPeerAlert(suite, TlsRefusalFixture(Mode::refuseClient, version, X509_V_ERR_CERT_HAS_EXPIRED),
+                      SSL_AD_CERTIFICATE_EXPIRED);
+      expectPeerAlert(suite, TlsRefusalFixture(Mode::refuseClient, version, X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY),
+                      SSL_AD_UNKNOWN_CA);
+      expectPeerAlert(suite, TlsRefusalFixture(Mode::refuseClient, version),
+                      tls13 ? SSL_AD_CERTIFICATE_REQUIRED : SSL_AD_HANDSHAKE_FAILURE, 1, false);
+
+      TlsRefusalFixture closed(Mode::closeNotify, version);
+      expectPeerAlert(suite, closed, 0);
+      EXPECT_TRUE(suite, closed.handshakeCount() != 0);
+      TlsRefusalFixture dropped(Mode::disconnect, version);
+      expectPeerAlert(suite, dropped, 0);
+      EXPECT_TRUE(suite, dropped.handshakeCount() != 0);
+
+      // Our refusal of the server's certificate is not the peer's alert.
+      expectPeerAlert(suite, TlsRefusalFixture(Mode::disconnect, version), 0, 1, true, false);
+   }
+}
+
 static MultiCurlClient::Config singleLoopbackPortConfig(TestSuite& suite)
 {
    MultiCurlClient::Config config;
@@ -2059,6 +2271,7 @@ int main()
    testBindFailureFallsThroughToTheNextAddress(suite);
    testRequestSentIsReportedWithTheFailure(suite);
    testHttp2SharesOneLocalPort(suite);
+   testPeerTlsAlertIsReported(suite);
    testQueuedPinExpiryReresolves(suite);
    testStructuredAuthorityAndReusableLocalBinds(suite);
    return suite.finish("MultiCurlClient");

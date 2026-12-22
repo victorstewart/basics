@@ -235,6 +235,11 @@ public:
       // Set once a connection was ready to carry the request. Until then a
       // failure proves the peer never saw it; afterwards it may have acted.
       bool requestMayHaveBeenSent = false;
+      // The fatal TLS alert (RFC 8446, 6.2) the peer sent on the connection of
+      // a request that did not succeed. 0, close_notify, means there was none.
+      // An alert this client sent, such as for the peer's certificate, is not
+      // recorded.
+      uint8_t peerTlsAlert = 0;
 
       bool succeeded(void) const
       {
@@ -287,6 +292,8 @@ private:
       String service;
       Vector<AsyncDnsResolver::Address> approvedAddresses;
       Result result;
+      // Shared with the TLS connection this transfer last used.
+      std::shared_ptr<uint8_t> peerTlsAlert;
       TimePoint submitted = Clock::now();
       TimePoint firstByteDeadline = TimePoint::max();
       TimePoint overallDeadline = TimePoint::max();
@@ -745,6 +752,49 @@ private:
       return close(fd);
    }
 
+   static void freePeerTlsAlert(void *, void *value, CRYPTO_EX_DATA *, int, long, void *)
+   {
+      delete static_cast<std::shared_ptr<uint8_t> *>(value);
+   }
+
+   static int peerTlsAlertIndex(void)
+   {
+      static const int index = SSL_CTX_get_ex_new_index(0, nullptr, nullptr, nullptr, freePeerTlsAlert);
+      return index;
+   }
+
+   static std::shared_ptr<uint8_t> *peerTlsAlertOf(const SSL *ssl)
+   {
+      return static_cast<std::shared_ptr<uint8_t> *>(
+          SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), peerTlsAlertIndex()));
+   }
+
+   static void tlsInfoCallback(const SSL *ssl, int where, int value)
+   {
+      if (where == SSL_CB_READ_ALERT && (value >> 8) == SSL3_AL_FATAL)
+      {
+         **peerTlsAlertOf(ssl) = uint8_t(value);
+      }
+   }
+
+   // curl makes one SSL_CTX per connection and calls this before the handshake.
+   // The alert is kept with the connection because a TLS 1.3 server refuses a
+   // client certificate after the client's handshake is done, when several
+   // requests may share it.
+   static CURLcode tlsContextCallback(CURL *, void *tlsContext, void *context)
+   {
+      SSL_CTX *ssl = static_cast<SSL_CTX *>(tlsContext);
+      auto alert = std::make_unique<std::shared_ptr<uint8_t>>(std::make_shared<uint8_t>(0));
+      static_cast<Transfer *>(context)->peerTlsAlert = *alert;
+      if (SSL_CTX_set_ex_data(ssl, peerTlsAlertIndex(), alert.get()) != 1)
+      {
+         return CURLE_OUT_OF_MEMORY;
+      }
+      (void)alert.release();
+      SSL_CTX_set_info_callback(ssl, tlsInfoCallback);
+      return CURLE_OK;
+   }
+
    static int prerequisiteCallback(void *context,
                                    char *primaryIp,
                                    char *localIp,
@@ -838,8 +888,7 @@ private:
             return CURL_PREREQFUNC_ABORT;
          }
       }
-      if (transfer.request.httpPolicy == HttpPolicy::requireHttp2 &&
-          transfer.scheme.equals("https"_ctv))
+      if (transfer.scheme.equals("https"_ctv))
       {
          curl_tlssessioninfo *session = nullptr;
          const CURLcode sessionStatus = curl_easy_getinfo(transfer.easy,
@@ -850,11 +899,12 @@ private:
          if (sessionStatus == CURLE_OK && session &&
              session->backend == CURLSSLBACKEND_OPENSSL && session->internals)
          {
-            SSL_get0_alpn_selected(static_cast<SSL *>(session->internals),
-                                   &protocol,
-                                   &protocolLength);
+            SSL *ssl = static_cast<SSL *>(session->internals);
+            transfer.peerTlsAlert = *peerTlsAlertOf(ssl);
+            SSL_get0_alpn_selected(ssl, &protocol, &protocolLength);
          }
-         if (protocol == nullptr || protocolLength != 2 || std::memcmp(protocol, "h2", 2) != 0)
+         if (transfer.request.httpPolicy == HttpPolicy::requireHttp2 &&
+             (protocol == nullptr || protocolLength != 2 || std::memcmp(protocol, "h2", 2) != 0))
          {
             transfer.forcedStatus = Status::httpVersionRejected;
             return CURL_PREREQFUNC_ABORT;
@@ -1608,6 +1658,9 @@ private:
       code = code == CURLE_OK ? curl_easy_setopt(easy, CURLOPT_PREREQFUNCTION,
                                                  prerequisiteCallback) : code;
       code = code == CURLE_OK ? curl_easy_setopt(easy, CURLOPT_PREREQDATA, &transfer) : code;
+      code = code == CURLE_OK ? curl_easy_setopt(easy, CURLOPT_SSL_CTX_FUNCTION,
+                                                 tlsContextCallback) : code;
+      code = code == CURLE_OK ? curl_easy_setopt(easy, CURLOPT_SSL_CTX_DATA, &transfer) : code;
       code = code == CURLE_OK ? curl_easy_setopt(easy, CURLOPT_PROXY, "") : code;
       code = code == CURLE_OK ? curl_easy_setopt(easy, CURLOPT_NOPROXY, "*") : code;
       code = code == CURLE_OK ? curl_easy_setopt(easy, CURLOPT_PROTOCOLS_STR,
@@ -2144,6 +2197,10 @@ private:
          finalStatus = Status::httpVersionRejected;
       }
       transfer->result.status = finalStatus;
+      if (finalStatus != Status::success && transfer->peerTlsAlert)
+      {
+         transfer->result.peerTlsAlert = *transfer->peerTlsAlert;
+      }
 
       Callback callback = transfer->callback;
       Ticket ticket = transfer->ticket;
