@@ -392,6 +392,45 @@ static void testAegisHelpersAndReset(TestSuite& suite)
   EXPECT_TRUE(suite, stream.role == ServiceRole::none);
 }
 
+// Larger than any allocator's small-object limit while AegisStream is not, the
+// shape that made a sized delete through the base corrupt the heap.
+struct OwningAegisStream : AegisStream {
+
+  bool *destroyed;
+  uint8_t state[2048] = {};
+
+  explicit OwningAegisStream(bool *_destroyed) : destroyed(_destroyed) {}
+  ~OwningAegisStream()
+  {
+    *destroyed = true;
+  }
+
+  static inline size_t freedBytes = 0;
+  static void operator delete(void *memory, size_t size)
+  {
+    freedBytes = size;
+    ::operator delete(memory, size);
+  }
+};
+
+template <typename Base>
+void expectBaseDeleteReleasesWholeStream(TestSuite& suite)
+{
+  bool destroyed = false;
+  OwningAegisStream::freedBytes = 0;
+  Base *base = new OwningAegisStream(&destroyed);
+  delete base;
+  EXPECT_TRUE(suite, destroyed);
+  EXPECT_EQ(suite, OwningAegisStream::freedBytes, sizeof(OwningAegisStream));
+}
+
+void testDeleteThroughBaseReleasesDerivedStream(TestSuite& suite)
+{
+  expectBaseDeleteReleasesWholeStream<AegisStream>(suite);
+  expectBaseDeleteReleasesWholeStream<TCPStream>(suite);
+  expectBaseDeleteReleasesWholeStream<Stream>(suite);
+}
+
 } // namespace
 
 int main()
@@ -408,6 +447,7 @@ int main()
   testAegisMalformedFramesAndTimestampSidecar(suite);
   testAegisQueuedFramesStaySaneBehindInFlightSubscriberHandshake(suite);
   testAegisHelpersAndReset(suite);
+  testDeleteThroughBaseReleasesDerivedStream(suite);
 
   return suite.finish("stream tests");
 }

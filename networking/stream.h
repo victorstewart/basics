@@ -136,6 +136,17 @@ public:
   StreamBuffer rBuffer;
   StreamBuffer wBuffer;
 
+  // Hubs hand a stream back as its base type and the owner deletes it there.
+  // The derived type may be larger and own more, so the delete has to
+  // dispatch to it: it destroys that state and passes the allocator the true
+  // size, which a sized operator delete trusts.
+  StreamBase() = default;
+  StreamBase(const StreamBase&) = default;
+  StreamBase(StreamBase&&) = default;
+  StreamBase& operator=(const StreamBase&) = default;
+  StreamBase& operator=(StreamBase&&) = default;
+  virtual ~StreamBase() = default;
+
   virtual void reset(void)
   {
     rBuffer.reset();
