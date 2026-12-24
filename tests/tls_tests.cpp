@@ -311,6 +311,57 @@ static void testHandshakeDataFlowAndReset(TestSuite& suite)
   freeCtx(serverContext);
 }
 
+static void testDecryptFromSeparateBuffer(TestSuite& suite)
+{
+  TLSMaterial serverMaterial = readPeerMaterial("peer-a");
+  SSL_CTX *serverContext = TLSBase::generateCtxFromPEM(
+      serverMaterial.chain.data(), uint32_t(serverMaterial.chain.size()),
+      serverMaterial.cert.data(), uint32_t(serverMaterial.cert.size()),
+      serverMaterial.key.data(), uint32_t(serverMaterial.key.size()));
+  SSL_CTX *clientContext = SSL_CTX_new(TLS_method());
+  EXPECT_TRUE(suite, serverContext != nullptr && clientContext != nullptr);
+  if (serverContext == nullptr || clientContext == nullptr)
+  {
+    freeCtx(serverContext);
+    freeCtx(clientContext);
+    return;
+  }
+  SSL_CTX_set_verify(serverContext, SSL_VERIFY_NONE, nullptr);
+  SSL_CTX_set_verify(clientContext, SSL_VERIFY_NONE, nullptr);
+  SSL_CTX_set_mode(serverContext, SSL_MODE_RELEASE_BUFFERS);
+
+  {
+    TLSBase server(serverContext, true);
+    TLSBase client(clientContext, false);
+    Buffer clientWire(0, MemoryType::heap);
+    Buffer clientPlain(0, MemoryType::heap);
+    Buffer serverWire(0, MemoryType::heap);
+    Buffer serverPlain(0, MemoryType::heap);
+    EXPECT_TRUE(suite, negotiateTLS(client, clientWire, clientPlain, server, serverWire, serverPlain));
+
+    // The pieces split records, so the last bytes of a record can release far
+    // more plaintext than arrived with them.
+    String payload = tls_test_support::makeDeterministicPayload(100'000);
+    clientWire.append(payload.data(), payload.size());
+    EXPECT_TRUE(suite, client.encryptInto(clientWire));
+    for (uint32_t piece : {16'000u, 700u, 16'384u, 1u, 33'000u, 40'000u})
+    {
+      const uint32_t bytes = std::min<uint32_t>(piece, uint32_t(clientWire.outstandingBytes()));
+      std::string received(reinterpret_cast<const char *>(clientWire.pHead()), bytes);
+      EXPECT_TRUE(suite, server.decryptFrom(serverPlain, reinterpret_cast<const uint8_t *>(received.data()), bytes));
+      clientWire.consume(bytes, true);
+    }
+    EXPECT_EQ(suite, clientWire.outstandingBytes(), uint64_t(0));
+    EXPECT_EQ(suite, serverPlain.outstandingBytes(), uint64_t(payload.size()));
+    EXPECT_TRUE(suite,
+                serverPlain.outstandingBytes() == payload.size() &&
+                    std::memcmp(serverPlain.pHead(), payload.data(), payload.size()) == 0);
+  }
+
+  freeCtx(serverContext);
+  freeCtx(clientContext);
+}
+
 static void testResetRetainsRotatedContext(TestSuite& suite)
 {
   TLSMaterial peerA = readPeerMaterial("peer-a");
@@ -430,6 +481,7 @@ int main()
   TestSuite suite;
   testContextLoadingAndStaticConfiguration(suite);
   testHandshakeDataFlowAndReset(suite);
+  testDecryptFromSeparateBuffer(suite);
   testResetRetainsRotatedContext(suite);
   testVerificationFailureAndNullSetup(suite);
   return suite.finish("tls_tests");

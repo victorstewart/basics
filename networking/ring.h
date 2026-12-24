@@ -149,6 +149,35 @@ private:
     }
   };
 
+  static constexpr uint32_t sharedReceiveBufferBytes = 16 * 1024;
+  static constexpr uint32_t sharedReceiveBufferCount = 256;
+  static constexpr uint32_t noBufferGroup = uint32_t(-1);
+
+  // Gives a shared receive buffer back when its completion has been handled,
+  // or dropped because the stream is gone.
+  struct SharedReceiveCompletion {
+
+    const bool used;
+
+    SharedReceiveCompletion(Operation op, const struct io_uring_cqe *cqe)
+        : used(op == Operation::recv && (cqe->flags & IORING_CQE_F_BUFFER) != 0)
+    {
+      if (used)
+      {
+        sharedReceiveData = bufferRingsByBgid[sharedReceiveGroup].bufferAtIndex(cqe->flags >> IORING_CQE_BUFFER_SHIFT);
+      }
+    }
+
+    ~SharedReceiveCompletion()
+    {
+      if (used)
+      {
+        relinquishBufferToRing(sharedReceiveGroup, sharedReceiveData);
+        sharedReceiveData = nullptr;
+      }
+    }
+  };
+
   struct MsghdrPackage {
 
     void *socket;
@@ -246,6 +275,8 @@ private:
   // 600     | 596292    | 598550 (+0.4%) | 555366 (-6.7%)
 
   static thread_local inline bytell_hash_map<uint32_t, BufferRing> bufferRingsByBgid;
+  static thread_local inline uint32_t sharedReceiveGroup = noBufferGroup;
+  static thread_local inline uint8_t *sharedReceiveData = nullptr;
   static thread_local inline bytell_hash_map<void *, uint64_t> socketGenerationByIdentity;
   static thread_local inline bytell_hash_map<void *, uint64_t> socketLifetimeOperationCountByIdentity;
   static thread_local inline bytell_hash_map<uint64_t, LinkTimeoutTracking> linkTimeoutTrackingByUserData;
@@ -1366,6 +1397,45 @@ public:
     }
   }
 
+  // Receives into a buffer shared by every stream that uses this call. The
+  // kernel takes one only when bytes have arrived, so a silent stream holds no
+  // receive memory. recvHandler reads the bytes from sharedReceiveBytes(),
+  // which are gone once it returns, and must queue the receive again after
+  // -ENOBUFS: the bytes are still in the socket.
+  template <typename T> requires (std::is_base_of_v<StreamBase, T> && std::is_base_of_v<SocketBase, T>)
+  static void queueSharedRecv(T *stream)
+  {
+    void *socket = socketIdentity(stream);
+    int submitFD = -1;
+    bool useFixedFile = false;
+    if (stream->pendingRecv || isClosing.contains(socket) ||
+        resolveSocketSubmitFD(stream, "queueSharedRecv", submitFD, useFixedFile) == false)
+    {
+      return;
+    }
+
+    if (sharedReceiveGroup == noBufferGroup)
+    {
+      sharedReceiveGroup = createBufferRing(sharedReceiveBufferBytes, sharedReceiveBufferCount);
+    }
+
+    noteSocketGeneration(stream);
+    stream->pendingRecv = true;
+    uint64_t userData = issueSocketOperationTracking(Operation::recv, socket, stream->ioGeneration);
+    assignSocketOperationUserData(stream, Operation::recv, userData);
+    struct io_uring_sqe *sqe = getSQESafe();
+    io_uring_prep_recv(sqe, submitFD, nullptr, sharedReceiveBufferBytes, 0);
+    io_uring_sqe_set_flags(sqe, IOSQE_BUFFER_SELECT | (useFixedFile ? IOSQE_FIXED_FILE : 0));
+    sqe->buf_group = sharedReceiveGroup;
+    sqe->user_data = userData;
+  }
+
+  // The bytes a queueSharedRecv delivered, only inside its recvHandler.
+  static const uint8_t *sharedReceiveBytes(void)
+  {
+    return sharedReceiveData;
+  }
+
   template <typename T> requires (std::is_base_of_v<SocketBase, T>)
   static bool queueConnect(T *socket, uint64_t timeoutMs = 0)
   {
@@ -2269,6 +2339,7 @@ public:
       }
     }
     bufferRingsByBgid.clear();
+    sharedReceiveGroup = noBufferGroup;
 
     // Unregistering files releases the ring's reference only. Slot zero
     // also owns the process descriptor returned by signalfd().
@@ -2828,6 +2899,7 @@ public:
         op = getOpFromUserData(user_data);
         object = getObjectFromUserData(user_data);
         result = cqe->res;
+        const SharedReceiveCompletion sharedReceive(op, cqe);
 #if BASICS_RING_STALL_RECORDER
         {
           int32_t stallTopic = -1;

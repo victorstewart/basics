@@ -427,6 +427,13 @@ public:
 
     if (BIO_ctrl_pending(rbio) > 0)
     {
+      const uint64_t encryptedBytes = wBuffer.size() + BIO_ctrl_pending(rbio);
+      if (wBuffer.tentativeCapacity() < encryptedBytes && wBuffer.reserve(Buffer::blockCapacity(encryptedBytes + 1)) == false)
+      {
+        wBuffer.reset();
+        return false;
+      }
+
       do
       {
         // read all the encrypted bytes from the rbio into the wBuffer
@@ -459,7 +466,13 @@ public:
     return true;
   }
 
+  // The received bytes are at the tail of rBuffer.
   bool decryptFrom(Buffer& rBuffer, uint32_t bytesRecved)
+  {
+    return decryptFrom(rBuffer, rBuffer.pTail(), bytesRecved);
+  }
+
+  bool decryptFrom(Buffer& rBuffer, const uint8_t *received, uint32_t bytesRecved)
   {
     if (bytesRecved == 0)
     {
@@ -474,11 +487,9 @@ public:
     uint64_t originalSize = rBuffer.size();
     uint32_t bytesConsumed = 0;
 
-    // rBuffer already has at least bytesRecved remaining capacity
     do
     {
-      // there might be data in the rBuffer, so write from the tail, and don't advance
-      int consumed = BIO_write(wbio, rBuffer.pTail() + bytesConsumed, bytesRecved - bytesConsumed);
+      int consumed = BIO_write(wbio, received + bytesConsumed, bytesRecved - bytesConsumed);
 
       if (consumed > 0)
       {
@@ -496,6 +507,19 @@ public:
       }
 
     } while (bytesConsumed < bytesRecved);
+
+    // Enough unless an earlier receive left part of a record behind, for which
+    // the loop below grows the buffer.
+    if (rBuffer.remainingCapacity() < bytesRecved)
+    {
+      rBuffer.shiftHeadToZero();
+      originalSize = rBuffer.size();
+      if (rBuffer.remainingCapacity() < bytesRecved &&
+          rBuffer.reserve(Buffer::blockCapacity(rBuffer.size() + bytesRecved)) == false)
+      {
+        return false;
+      }
+    }
 
     if (BIO_ctrl_pending(wbio) > 0 || SSL_has_pending(ssl))
     {

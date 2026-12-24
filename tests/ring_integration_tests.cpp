@@ -13,6 +13,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <memory>
 #include <new>
 #include <poll.h>
 #include <string>
@@ -2006,6 +2007,165 @@ static void testCloseWaitsForPriorGenerationTimedRecvBeforeAddressReuse(TestSuit
   EXPECT_TRUE(suite, interfacer.replacementHasDefaultGeneration);
 }
 
+static void testSharedReceiveServesMoreStreamsThanBuffers(TestSuite& suite)
+{
+  // Every stream has bytes waiting, so the first pass takes every shared buffer
+  // and the streams left over must try again without losing any.
+  static constexpr uint32_t nStreams = 300;
+  static constexpr uint32_t nBytes = 40'000;
+
+  struct SharedReceiveInterface final : RingInterface
+  {
+    TestSuite& suite;
+    std::vector<std::unique_ptr<UnixStream>> streams;
+    std::vector<uint32_t> receivedBytes;
+    TimeoutPacket deadline;
+    uint32_t outOfBuffers = 0;
+    uint32_t wrongBytes = 0;
+    uint32_t errors = 0;
+    uint32_t finished = 0;
+    uint32_t closed = 0;
+    bool deadlineFired = false;
+
+    explicit SharedReceiveInterface(TestSuite& testSuite)
+        : suite(testSuite)
+    {
+      deadline.setTimeoutSeconds(20);
+    }
+
+    uint32_t indexOf(void *socket) const
+    {
+      uint32_t index = 0;
+      while (index < streams.size() && streams[index].get() != socket)
+      {
+        ++index;
+      }
+      return index;
+    }
+
+    void recvHandler(void *socket, int result) override
+    {
+      const uint32_t index = indexOf(socket);
+      if (index == streams.size())
+      {
+        ++errors;
+        return;
+      }
+      UnixStream& stream = *streams[index];
+      stream.pendingRecv = false;
+      if (result == -ENOBUFS)
+      {
+        ++outOfBuffers;
+      }
+      else if (result <= 0)
+      {
+        ++errors;
+        return;
+      }
+      else
+      {
+        const uint8_t *bytes = Ring::sharedReceiveBytes();
+        for (int offset = 0; offset < result; ++offset)
+        {
+          wrongBytes += bytes[offset] != uint8_t(index * 7 + (receivedBytes[index] + uint32_t(offset)) / 100);
+        }
+        receivedBytes[index] += uint32_t(result);
+      }
+
+      if (receivedBytes[index] < nBytes)
+      {
+        Ring::queueSharedRecv(&stream);
+      }
+      else if (++finished == nStreams)
+      {
+        // One stream closes with a receive armed, the others without.
+        Ring::queueSharedRecv(streams[0].get());
+        for (auto& finishedStream : streams)
+        {
+          Ring::queueCancelAll(finishedStream.get());
+          Ring::queueClose(finishedStream.get());
+        }
+      }
+    }
+
+    void closeHandler(void *) override
+    {
+      if (++closed == nStreams)
+      {
+        Ring::exit = true;
+      }
+    }
+
+    void timeoutHandler(TimeoutPacket *packet, int result) override
+    {
+      if (packet == &deadline && result == -ETIME)
+      {
+        deadlineFired = true;
+        Ring::exit = true;
+      }
+    }
+  } interfacer(suite);
+
+  std::vector<int> peers;
+  std::vector<uint8_t> payload(nBytes);
+  interfacer.receivedBytes.assign(nStreams, 0);
+  for (uint32_t index = 0; index < nStreams; ++index)
+  {
+    int fds[2] = {-1, -1};
+    EXPECT_EQ(suite, socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fds), 0);
+    if (fds[0] < 0)
+    {
+      break;
+    }
+    peers.push_back(fds[1]);
+    interfacer.streams.push_back(std::make_unique<UnixStream>());
+    interfacer.streams.back()->setUnixPairHalf(fds[0]);
+    for (uint32_t offset = 0; offset < nBytes; ++offset)
+    {
+      payload[offset] = uint8_t(index * 7 + offset / 100);
+    }
+    EXPECT_EQ(suite, ::write(fds[1], payload.data(), nBytes), ssize_t(nBytes));
+  }
+
+  if (peers.size() == nStreams)
+  {
+    Ring::interfacer = &interfacer;
+    Ring::lifecycler = nullptr;
+    Ring::exit = false;
+    Ring::shuttingDown = false;
+    Ring::createRing(1024, 2048, nStreams + 8, nStreams + 4, -1, -1, 8);
+    for (auto& stream : interfacer.streams)
+    {
+      Ring::installFDIntoFixedFileSlot(stream.get());
+      Ring::queueSharedRecv(stream.get());
+    }
+    Ring::queueTimeout(&interfacer.deadline);
+    Ring::start();
+    Ring::shutdownForExec();
+    Ring::interfacer = nullptr;
+    Ring::lifecycler = nullptr;
+    Ring::exit = false;
+    Ring::shuttingDown = false;
+
+    EXPECT_FALSE(suite, interfacer.deadlineFired);
+    EXPECT_EQ(suite, interfacer.finished, nStreams);
+    EXPECT_EQ(suite, interfacer.closed, nStreams);
+    EXPECT_EQ(suite, interfacer.wrongBytes, uint32_t(0));
+    EXPECT_EQ(suite, interfacer.errors, uint32_t(0));
+    EXPECT_TRUE(suite, interfacer.outOfBuffers > 0);
+    EXPECT_TRUE(suite, Ring::sharedReceiveBytes() == nullptr);
+    for (auto& stream : interfacer.streams)
+    {
+      EXPECT_EQ(suite, stream->rBuffer.tentativeCapacity(), uint64_t(0));
+    }
+  }
+
+  for (int peer : peers)
+  {
+    ::close(peer);
+  }
+}
+
 static void testLinkedRecvTimeoutSurvivesFullSubmissionQueue(TestSuite& suite)
 {
   // The recv SQE takes the last free SQ slot. Its LINK_TIMEOUT must still be
@@ -2637,6 +2797,11 @@ int main()
     testQueueCancelAllSupportsRawAndFixedSocketFDs(suite);
     return suite.finish("ring integration tests");
   }
+  if (std::getenv("BASICS_TEST_SHARED_RECEIVE") != nullptr)
+  {
+    testSharedReceiveServesMoreStreamsThanBuffers(suite);
+    return suite.finish("ring integration tests");
+  }
   if (std::getenv("BASICS_TEST_LINKED_TIMEOUT_FULL_SQ") != nullptr)
   {
     testLinkedRecvTimeoutSurvivesFullSubmissionQueue(suite);
@@ -2657,6 +2822,7 @@ int main()
   testCloseRetiresPendingShutdownWithoutStaleCallback(suite);
   testQueueCancelAllSupportsRawAndFixedSocketFDs(suite);
   testLinkedRecvTimeoutSurvivesFullSubmissionQueue(suite);
+  testSharedReceiveServesMoreStreamsThanBuffers(suite);
   testRawFDPollReadinessCancellationAndRace(suite);
   testRingletSendRecvAndTimeout(suite);
   testCanceledWaitidReachesOwner(suite);
