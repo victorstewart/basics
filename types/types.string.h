@@ -10,6 +10,7 @@
 
 // #include <CppBenchSubstrSearch/substr_search.hpp> // https://github.com/ashvardanian/StringZilla
 #include <itoa/jeaiii_to_text.h>
+#include <bit>
 #include <cstring>
 #include <base/dtoa_milo.h>
 #include <tuple>
@@ -1777,11 +1778,6 @@ public:
               string = reallocated;
               capacity = roundedCapacity;
 #else
-              if (lengthToCopy == 0)
-              {
-                lengthToCopy = length;
-              }
-              lengthToCopy = boundedLength(lengthToCopy, capacity);
               clampLengthToCapacity();
 
               uint64_t roundedCapacity = roundUpTo16(newCapacity);
@@ -1790,18 +1786,14 @@ public:
                 return false;
               }
 
-              uint8_t *newString = (uint8_t *)malloc(roundedCapacity);
-              if (newString == nullptr)
+              // Often grows in place. It keeps every reserved byte, so also
+              // those a serializer wrote past the length.
+              uint8_t *reallocated = (uint8_t *)realloc(string, roundedCapacity);
+              if (reallocated == nullptr)
               {
                 return false;
               }
-
-              if (lengthToCopy > 0)
-              {
-                memcpy(newString, string, lengthToCopy);
-              }
-              free(string);
-              string = newString;
+              string = reallocated;
               capacity = roundedCapacity;
 #endif
             }
@@ -2344,6 +2336,20 @@ class Buffer : public String {
 public:
 
   uint64_t head = 0;
+
+  // The capacity to reserve for bytes that arrive piece by piece. Starting at
+  // 2 KB and doubling spares a network buffer most of the copies that growing
+  // from 16 bytes costs, and reuses the allocator's common block sizes.
+  static uint64_t blockCapacity(uint64_t requested)
+  {
+    constexpr uint64_t smallest = 2048;
+    constexpr uint64_t largest = 1024 * 1024;
+    if (requested > largest)
+    {
+      return requested;
+    }
+    return requested <= smallest ? smallest : std::bit_ceil(requested);
+  }
 
   virtual uint8_t *pHead(void) const
   {

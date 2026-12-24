@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -424,6 +425,33 @@ void expectBaseDeleteReleasesWholeStream(TestSuite& suite)
   EXPECT_EQ(suite, OwningAegisStream::freedBytes, sizeof(OwningAegisStream));
 }
 
+static void testStreamBufferGrowsInBlocks(TestSuite& suite)
+{
+  const std::string piece(500, 'x');
+  const auto bytes = reinterpret_cast<const uint8_t *>(piece.data());
+
+  StreamBuffer buffer;
+  uint32_t growths = 0;
+  uint64_t capacity = 0;
+  for (uint32_t index = 0; index < 100; ++index)
+  {
+    buffer.append(bytes, piece.size());
+    growths += buffer.reservedBytes() != capacity;
+    capacity = buffer.reservedBytes();
+  }
+  EXPECT_EQ(suite, growths, uint32_t(6)); // 2, 4, 8, 16, 32 and 64 KB
+  EXPECT_EQ(suite, capacity, uint64_t(65536));
+  EXPECT_EQ(suite, buffer.outstandingBytes(), uint64_t(50000));
+  EXPECT_TRUE(suite, buffer.pHead()[0] == 'x' && buffer.pTail()[-1] == 'x');
+
+  // An exact reservation of a block size stays exact, and a very large one is
+  // not rounded up.
+  StreamBuffer exact;
+  exact.reserve(16384);
+  EXPECT_EQ(suite, exact.reservedBytes(), uint64_t(16384));
+  EXPECT_EQ(suite, Buffer::blockCapacity(3 * 1024 * 1024), uint64_t(3 * 1024 * 1024));
+}
+
 void testDeleteThroughBaseReleasesDerivedStream(TestSuite& suite)
 {
   expectBaseDeleteReleasesWholeStream<AegisStream>(suite);
@@ -448,6 +476,7 @@ int main()
   testAegisQueuedFramesStaySaneBehindInFlightSubscriberHandshake(suite);
   testAegisHelpersAndReset(suite);
   testDeleteThroughBaseReleasesDerivedStream(suite);
+  testStreamBufferGrowsInBlocks(suite);
 
   return suite.finish("stream tests");
 }

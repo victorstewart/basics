@@ -61,6 +61,11 @@ public:
 
   virtual bool reserve(uint64_t newCapacity, uint64_t lengthToCopy = 0)
   {
+    if (newCapacity > capacity)
+    {
+      newCapacity = blockCapacity(newCapacity);
+    }
+
     // capacity > 0 because allow the first reservation
     if (capacity > 0 && newCapacity > capacity)
     {
