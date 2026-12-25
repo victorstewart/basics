@@ -123,6 +123,41 @@ public:
     }
   }
 
+  // Makes room for moreBytes by dropping bytes already consumed instead of
+  // growing. A busy stream always has something left to send, so its consumed
+  // bytes would otherwise stay until it goes idle. Moves the outstanding bytes
+  // to offset 0, so call it only between whole frames.
+  void reclaimConsumed(uint64_t moreBytes)
+  {
+    const uint64_t outstanding = outstandingBytes();
+    // Moving no more than was consumed keeps the cost per byte sent constant.
+    if (memory == MemoryType::readOnly || remainingCapacity() >= moreBytes || head == 0 || head < outstanding)
+    {
+      return;
+    }
+
+    if (sendInFlight == false || sendSourceIsBase != isBase)
+    {
+      shiftHeadToZero();
+      return;
+    }
+
+    // The kernel is still reading these bytes: leave them and continue in the
+    // other buffer.
+    other.clear();
+    if (other.reserve(blockCapacity(outstanding + moreBytes)) == false)
+    {
+      return;
+    }
+    if (outstanding > 0)
+    {
+      other.append(pHead(), outstanding);
+    }
+    Buffer::clear();
+    swap();
+    isBase = !isBase;
+  }
+
   void noteSendQueued(void)
   {
     sendInFlight = true;
@@ -690,6 +725,7 @@ public:
     uint32_t padding = (16 - (messageSize % 16)) % 16; // pad it to multiple of 16 so its 16 byte aligned
     messageSize += padding;
 
+    wBuffer.reclaimConsumed(messageSize);
     if (wBuffer.need(messageSize) == false)
     {
       return;

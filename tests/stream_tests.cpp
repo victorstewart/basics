@@ -459,6 +459,71 @@ void testDeleteThroughBaseReleasesDerivedStream(TestSuite& suite)
   expectBaseDeleteReleasesWholeStream<Stream>(suite);
 }
 
+// A stream that always has another send waiting never empties its buffer. The
+// bytes already sent must still be dropped, without moving the ones the kernel
+// is reading, and the receiver must see every message once and in order.
+static void testBusyAegisStreamDropsSentBytes(TestSuite& suite)
+{
+  AegisStream sender;
+  AegisStream receiver;
+  sender.secret = receiver.secret = 0x1234;
+  sender.wBuffer.reserve(4096);
+
+  uint32_t written = 0;
+  uint32_t received = 0;
+  bool intact = true;
+  bool inOrder = true;
+  uint64_t largest = 0;
+  auto write = [&] {
+    uint8_t message[200];
+    memset(message, uint8_t(written), sizeof(message));
+    memcpy(message, &written, sizeof(written));
+    written += 1;
+    String plaintext;
+    plaintext.append(message, sizeof(message));
+    sender.encrypt(plaintext);
+  };
+
+  for (int index = 0; index < 8; ++index)
+  {
+    write();
+  }
+  for (int round = 0; round < 5000; ++round)
+  {
+    // One send takes part of what waits, and more arrives while it is in flight.
+    const uint64_t sending = std::min<uint64_t>(sender.wBuffer.outstandingBytes(), 1 + (round * 977) % 3000);
+    const uint8_t *source = sender.wBuffer.pHead();
+    const std::string inFlight(reinterpret_cast<const char *>(source), sending);
+    sender.wBuffer.noteSendQueued();
+    while (sender.wBuffer.outstandingBytes() < sending + 1500)
+    {
+      write();
+    }
+    intact = intact && memcmp(source, inFlight.data(), sending) == 0;
+    receiver.rBuffer.append(source, sending);
+    sender.wBuffer.consume(sending, true);
+    sender.wBuffer.noteSendCompleted();
+    largest = std::max(largest, sender.wBuffer.reservedBytes());
+
+    bool failed = false;
+    receiver.extractMessages<AegisMessage>([&] (AegisMessage *message) {
+      String plaintext;
+      uint32_t number = UINT32_MAX;
+      if (receiver.decrypt(message, plaintext) && plaintext.size() == 200)
+      {
+        memcpy(&number, plaintext.data(), sizeof(number));
+      }
+      inOrder = inOrder && number == received;
+      received += 1;
+    }, true, UINT32_MAX, AegisStream::minMessageSize, AegisStream::maxMessageSize, failed);
+    inOrder = inOrder && failed == false;
+  }
+  EXPECT_TRUE(suite, intact);
+  EXPECT_TRUE(suite, inOrder);
+  EXPECT_TRUE(suite, received > 10'000);
+  EXPECT_TRUE(suite, largest <= 32 * 1024);
+}
+
 } // namespace
 
 int main()
@@ -477,6 +542,7 @@ int main()
   testAegisHelpersAndReset(suite);
   testDeleteThroughBaseReleasesDerivedStream(suite);
   testStreamBufferGrowsInBlocks(suite);
+  testBusyAegisStreamDropsSentBytes(suite);
 
   return suite.finish("stream tests");
 }
