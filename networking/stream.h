@@ -680,7 +680,7 @@ public:
 
   void encryptFrame(const uint8_t *plaintextHead, uint32_t plaintextSize)
   {
-    uint128_t nonce = Crypto::secureRandomNumber<uint128_t>();
+    uint128_t nonce = Crypto::randomFrameNonce();
 
     uint32_t encryptedDataSize = 16 + plaintextSize; // encrypted messsage is the same number of bytes as the plaintext, we just add 16 for the authentication tag
 

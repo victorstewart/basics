@@ -9,6 +9,10 @@
 #include <openssl/rand.h>
 #include <openssl/hmac.h>
 #include <openssl/evp.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #pragma once
 
@@ -36,6 +40,75 @@ static void fillWithSecureRandomBytes(uint8_t *buffer, uint32_t nBytes)
     buffer += chunk;
     nBytes -= chunk;
   }
+}
+
+// A random 128-bit nonce for one encrypted frame. OpenSSL makes a system call
+// for every request, so each thread draws a page of them at a time. For values
+// that travel in the clear: keys and tokens belong to secureRandomNumber.
+//
+// The page is wiped in a forked child, however it was forked, so no two
+// processes ever send the same nonce. Without that guarantee nothing is kept.
+static uint128_t randomFrameNonce(void)
+{
+#if defined(__linux__) && defined(MADV_WIPEONFORK)
+  constexpr uint32_t capacity = 4096 / sizeof(uint128_t) - 1;
+  struct Page {
+    uint64_t available; // a wiped page has none
+    uint64_t unused;
+    uint128_t nonces[capacity];
+  };
+  static_assert(sizeof(Page) == 4096);
+
+  struct Mapping {
+    Page *page = nullptr;
+    size_t bytes = 0;
+
+    Mapping()
+    {
+      const long pageSize = sysconf(_SC_PAGESIZE);
+      if (pageSize < long(sizeof(Page)))
+      {
+        return;
+      }
+      void *memory = mmap(nullptr, size_t(pageSize), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (memory == MAP_FAILED)
+      {
+        return;
+      }
+      if (madvise(memory, size_t(pageSize), MADV_WIPEONFORK) != 0)
+      {
+        (void)munmap(memory, size_t(pageSize));
+        return;
+      }
+      page = static_cast<Page *>(memory);
+      bytes = size_t(pageSize);
+    }
+
+    ~Mapping()
+    {
+      if (page != nullptr)
+      {
+        (void)munmap(page, bytes);
+        page = nullptr;
+      }
+    }
+  };
+
+  static thread_local Mapping mapping;
+  if (Page *page = mapping.page; page != nullptr)
+  {
+    if (page->available == 0)
+    {
+      fillWithSecureRandomBytes(reinterpret_cast<uint8_t *>(page->nonces), sizeof(page->nonces));
+      page->available = capacity;
+    }
+    page->available -= 1;
+    return page->nonces[page->available];
+  }
+#endif
+  uint128_t nonce;
+  fillWithSecureRandomBytes(reinterpret_cast<uint8_t *>(&nonce), sizeof(nonce));
+  return nonce;
 }
 
 static String randomString(uint32_t length)

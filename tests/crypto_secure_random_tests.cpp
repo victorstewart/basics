@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "tests/test_support.h"
 
+#include <set>
+#include <signal.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -42,6 +45,64 @@ static void testFillsBuffer(TestSuite& suite)
   uint8_t untouched = 0x5a;
   Crypto::fillWithSecureRandomBytes(&untouched, 0);
   EXPECT_TRUE(suite, untouched == 0x5a);
+}
+
+// Nonces come from a page drawn ahead of time. Across several pages none
+// repeats, and a forked child, whichever way it was forked, never sends one
+// the parent also sends.
+static void testFrameNoncesNeverRepeat(TestSuite& suite)
+{
+  std::set<std::pair<uint64_t, uint64_t>> seen;
+  auto isNew = [&] (uint128_t nonce) {
+    return seen.emplace(uint64_t(nonce >> 64), uint64_t(nonce)).second;
+  };
+  bool allNew = true;
+  for (int index = 0; index < 1000; ++index)
+  {
+    allNew = isNew(Crypto::randomFrameNonce()) && allNew;
+  }
+  EXPECT_TRUE(suite, allNew);
+
+  for (const bool rawClone : {false, true})
+  {
+    int pipes[2] = {-1, -1};
+    if (pipe(pipes) != 0)
+    {
+      EXPECT_TRUE(suite, false);
+      return;
+    }
+    (void)Crypto::randomFrameNonce();
+#if defined(__linux__)
+    const pid_t child = rawClone ? pid_t(syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0)) : fork();
+#else
+    const pid_t child = fork();
+#endif
+    uint128_t nonces[300] = {};
+    if (child == 0)
+    {
+      for (uint128_t& nonce : nonces)
+      {
+        nonce = Crypto::randomFrameNonce();
+      }
+      _exit(write(pipes[1], nonces, sizeof(nonces)) == ssize_t(sizeof(nonces)) ? 0 : 1);
+    }
+    bool parentNew = true;
+    for (int index = 0; index < 300; ++index)
+    {
+      parentNew = isNew(Crypto::randomFrameNonce()) && parentNew;
+    }
+    int status = -1;
+    EXPECT_TRUE(suite, child > 0 && waitpid(child, &status, 0) == child && status == 0);
+    close(pipes[1]);
+    EXPECT_TRUE(suite, read(pipes[0], nonces, sizeof(nonces)) == ssize_t(sizeof(nonces)));
+    close(pipes[0]);
+    bool childNew = true;
+    for (const uint128_t nonce : nonces)
+    {
+      childNew = isNew(nonce) && childNew;
+    }
+    EXPECT_TRUE(suite, parentNew && childNew);
+  }
 }
 
 // A generator that cannot produce bytes must stop the caller instead of
@@ -85,6 +146,7 @@ int main()
 {
   TestSuite suite;
   testFillsBuffer(suite);
+  testFrameNoncesNeverRepeat(suite);
   testFailsClosedWhenGeneratorFails(suite);
   return suite.finish("crypto secure random tests");
 }
