@@ -445,7 +445,7 @@ static bool ringSupported(void)
       Ring::lifecycler = nullptr;
       Ring::exit = false;
       Ring::shuttingDown = false;
-      Ring::createRing(32, 64, 4, 2, -1, -1, 4);
+      Ring::createRing(32, 64, 4, 2, -1, 4);
       Ring::shutdownForExec();
       _exit(0);
    }
@@ -559,7 +559,7 @@ static void runScenario(TestSuite& suite,
    Ring::shuttingDown = false;
    RingDispatcher::dispatcher = nullptr;
    RingDispatcher dispatcher;
-   Ring::createRing(128, 256, 8, 2, -1, -1, 8);
+   Ring::createRing(128, 256, 8, 2, -1, 8);
    RingDispatcher::installMultiplexee(&monitor, &monitor);
    RingDispatcher::installMultiplexer(&monitor);
 
@@ -901,7 +901,7 @@ static void testDispatcherAndSingleOwnerAdmission(TestSuite& suite, DnsFixture& 
    Ring::lifecycler = nullptr;
    RingDispatcher::dispatcher = nullptr;
    RingDispatcher dispatcher;
-   Ring::createRing(32, 64, 4, 2, -1, -1, 4);
+   Ring::createRing(32, 64, 4, 2, -1, 4);
    Resolver::BackendConfig backend;
    backend.servers = fixture.servers();
    Resolver first({}, backend);
@@ -1071,7 +1071,7 @@ static void testCachedCallbackCanReleaseIdleWrapper(TestSuite& suite, DnsFixture
    Ring::shuttingDown = false;
    RingDispatcher::dispatcher = nullptr;
    RingDispatcher dispatcher;
-   Ring::createRing(64, 128, 4, 2, -1, -1, 4);
+   Ring::createRing(64, 128, 4, 2, -1, 4);
 
    CacheSelfReleaseMonitor monitor;
    RingDispatcher::installMultiplexee(&monitor, &monitor);

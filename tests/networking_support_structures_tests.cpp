@@ -823,7 +823,7 @@ static void testQueueCancelTargetsRequestedTrackedOperationWithCompetitor(TestSu
   Ring::lifecycler = nullptr;
   Ring::exit = false;
   Ring::shuttingDown = false;
-  Ring::createRing(8, 8, 8, 2, -1, -1, 0);
+  Ring::createRing(8, 8, 8, 2, -1, 0);
 
   int competitorFD = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
   int targetFD = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -1284,7 +1284,7 @@ static void testQueueRecvGrowsFullBufferBeforeArming(TestSuite& suite)
     Ring::lifecycler = nullptr;
     Ring::exit = false;
     Ring::shuttingDown = false;
-    Ring::createRing(8, 8, 32, 32, -1, -1, 0);
+    Ring::createRing(8, 8, 32, 32, -1, 0);
     createdRing = (Ring::getRingFD() > 0);
   }
 

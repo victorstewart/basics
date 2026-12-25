@@ -29,7 +29,7 @@ static bool ringSupported(void)
       Ring::lifecycler = nullptr;
       Ring::exit = false;
       Ring::shuttingDown = false;
-      Ring::createRing(32, 64, 4, 2, -1, -1, 4);
+      Ring::createRing(32, 64, 4, 2, -1, 4);
       Ring::shutdownForExec();
       _exit(0);
    }
@@ -666,7 +666,7 @@ static Vector<MultiCurlClient::Result> runCurlBatch(TestSuite& suite,
    Ring::shuttingDown = false;
    RingDispatcher::dispatcher = nullptr;
    RingDispatcher dispatcher;
-   Ring::createRing(128, 256, 8, 2, -1, -1, 8);
+   Ring::createRing(128, 256, 8, 2, -1, 8);
 
    CurlBatchScenario scenario;
    scenario.expected = requests.size();
@@ -1705,7 +1705,7 @@ static void testConcurrentCompletionCancellationAndShutdown(TestSuite& suite)
    Ring::shuttingDown = false;
    RingDispatcher::dispatcher = nullptr;
    RingDispatcher dispatcher;
-   Ring::createRing(128, 256, 8, 2, -1, -1, 8);
+   Ring::createRing(128, 256, 8, 2, -1, 8);
 
    Scenario scenario(suite);
    RingDispatcher::installMultiplexee(&scenario, &scenario);
@@ -1876,7 +1876,7 @@ static void testResetAndActiveShutdownBarriers(TestSuite& suite, bool resetMode)
    Ring::shuttingDown = false;
    RingDispatcher::dispatcher = nullptr;
    RingDispatcher dispatcher;
-   Ring::createRing(64, 128, 4, 2, -1, -1, 4);
+   Ring::createRing(64, 128, 4, 2, -1, 4);
 
    ResetScenario scenario;
    scenario.resetMode = resetMode;
@@ -2018,7 +2018,7 @@ static void testQueuedPinExpiryReresolves(TestSuite& suite)
    Ring::shuttingDown = false;
    RingDispatcher::dispatcher = nullptr;
    RingDispatcher dispatcher;
-   Ring::createRing(128, 256, 8, 2, -1, -1, 8);
+   Ring::createRing(128, 256, 8, 2, -1, 8);
 
    PinRefreshScenario scenario;
    RingDispatcher::installMultiplexee(&scenario, &scenario);
@@ -2193,7 +2193,7 @@ static void testStructuredAuthorityAndReusableLocalBinds(TestSuite& suite)
    Ring::shuttingDown = false;
    RingDispatcher::dispatcher = nullptr;
    RingDispatcher dispatcher;
-   Ring::createRing(64, 128, 4, 2, -1, -1, 4);
+   Ring::createRing(64, 128, 4, 2, -1, 4);
 
    LocalBindsScenario scenario;
    RingDispatcher::installMultiplexee(&scenario, &scenario);

@@ -171,7 +171,7 @@ static bool ringSupported()
     Ring::exit = false;
     Ring::shuttingDown = false;
 
-    Ring::createRing(32, 32, 8, 2, -1, -1, 8);
+    Ring::createRing(32, 32, 8, 2, -1, 8);
     Ring::shutdownForExec();
     _exit(0);
   }
@@ -432,7 +432,7 @@ static uint64_t runRingLoopbackProfile(uint32_t iterations, uint32_t payloadByte
     Ring::lifecycler = nullptr;
     Ring::exit = false;
     Ring::shuttingDown = false;
-    Ring::createRing(128, 256, 16, 4, -1, -1, 16);
+    Ring::createRing(128, 256, 16, 4, -1, 16);
     Ring::installFDIntoFixedFileSlot(&interfacer.listener);
     Ring::queueAccept(&interfacer.listener);
     Ring::queueTimeout(&interfacer.deadline);

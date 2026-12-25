@@ -640,7 +640,7 @@ static void testAsyncFlushBoundsAndDelayedOutOfOrderAcks(TestSuite& suite)
   Ring::lifecycler = &dispatcher;
   Ring::exit = false;
   Ring::shuttingDown = false;
-  Ring::createRing(64, 128, 8, 2, -1, -1, 8);
+  Ring::createRing(64, 128, 8, 2, -1, 8);
   Ring::queueTimeout(&scenario.sample);
   Ring::queueTimeout(&scenario.earlyCompletionProbe);
   Ring::queueTimeout(&scenario.guard);
@@ -772,7 +772,7 @@ static void testAsyncFlushCancellationAndTimeout(TestSuite& suite)
   Ring::lifecycler = &dispatcher;
   Ring::exit = false;
   Ring::shuttingDown = false;
-  Ring::createRing(64, 128, 8, 2, -1, -1, 8);
+  Ring::createRing(64, 128, 8, 2, -1, 8);
   Ring::queueTimeout(&scenario.guard);
   auto handle = stream.flushAsync([&](int status) {
     ++scenario.callbacks;
@@ -810,7 +810,7 @@ static void testAsyncFlushCancellationAndTimeout(TestSuite& suite)
   Ring::lifecycler = &timeoutDispatcher;
   Ring::exit = false;
   Ring::shuttingDown = false;
-  Ring::createRing(64, 128, 8, 2, -1, -1, 8);
+  Ring::createRing(64, 128, 8, 2, -1, 8);
   Ring::queueTimeout(&timeoutScenario.guard);
   const auto timeoutHandle = timeoutStream.flushAsync([&](int status) {
     ++timeoutScenario.callbacks;
@@ -879,7 +879,7 @@ static void testAsyncFlushNegativeAck(TestSuite& suite)
   Ring::lifecycler = &dispatcher;
   Ring::exit = false;
   Ring::shuttingDown = false;
-  Ring::createRing(64, 128, 8, 2, -1, -1, 8);
+  Ring::createRing(64, 128, 8, 2, -1, 8);
   Ring::queueTimeout(&scenario.guard);
   const auto handle = stream.flushAsync([&](int result) { ++callbacks; status = result; Ring::exit = true; });
   EXPECT_TRUE(suite, handle.valid());
@@ -934,7 +934,7 @@ static void testAsyncFlushDumpTerminalErrors(TestSuite& suite)
     Ring::lifecycler = &dispatcher;
     Ring::exit = false;
     Ring::shuttingDown = false;
-    Ring::createRing(64, 128, 8, 2, -1, -1, 8);
+    Ring::createRing(64, 128, 8, 2, -1, 8);
     Ring::queueTimeout(&stopper.guard);
     const auto handle = stream.flushAsync([&](int result) { ++callbacks; status = result; Ring::exit = true; });
     EXPECT_TRUE(suite, handle.valid());
@@ -972,7 +972,7 @@ static void testAsyncFlushStreamDestructionDrainsOutstandingCQEs(TestSuite& suit
   Ring::lifecycler = &dispatcher;
   Ring::exit = false;
   Ring::shuttingDown = false;
-  Ring::createRing(64, 128, 8, 2, -1, -1, 8);
+  Ring::createRing(64, 128, 8, 2, -1, 8);
   Ring::queueTimeout(&stopper.guard);
   {
     NetlinkStream stream;
@@ -1020,7 +1020,7 @@ static void testReadonlyLoopbackGetInfoAsyncMatchesSync(TestSuite& suite)
   Ring::lifecycler = &dispatcher;
   Ring::exit = false;
   Ring::shuttingDown = false;
-  Ring::createRing(64, 128, 8, 2, -1, -1, 8);
+  Ring::createRing(64, 128, 8, 2, -1, 8);
   Ring::queueTimeout(&stopper.guard);
   const auto handle = asynchronous.getInfoAsync([&](int result) { ++callbacks; status = result; Ring::exit = true; });
   EXPECT_TRUE(suite, handle.valid());
@@ -1053,7 +1053,7 @@ static void testAsyncResponseCanDestroyItsStream(TestSuite& suite)
   Ring::lifecycler = &dispatcher;
   Ring::exit = false;
   Ring::shuttingDown = false;
-  Ring::createRing(64, 128, 8, 2, -1, -1, 8);
+  Ring::createRing(64, 128, 8, 2, -1, 8);
   Ring::queueTimeout(&stopper.guard);
   auto stream = std::make_unique<NetlinkStream>();
   stream->socket.close();

@@ -2682,7 +2682,7 @@ public:
   // so it's acutally not useful, because we can solve both in one go as we do now
   //
   // don't register more than 512-ish fixed files with valgrind
-  static void createRing(uint32_t sqeCount, uint32_t cqeCount, uint32_t nFixedFiles, uint32_t nReserveFixedFiles, int workQueueFD, int sqpollCore, uint32_t nMsghdrPackages, bool requireSQPoll = false, RingProcessIntegration requestedProcessIntegration = RingProcessIntegration::enabled)
+  static void createRing(uint32_t sqeCount, uint32_t cqeCount, uint32_t nFixedFiles, uint32_t nReserveFixedFiles, int workQueueFD, uint32_t nMsghdrPackages, RingProcessIntegration requestedProcessIntegration = RingProcessIntegration::enabled)
   {
     const bool integrateProcess = requestedProcessIntegration == RingProcessIntegration::enabled;
     writeCreateRingStage("worker:ring-enter");
@@ -2768,12 +2768,7 @@ public:
     struct io_uring_params params = {};
     params.cq_entries = cqeCount;
     // we can't use IORING_SETUP_REGISTERED_FD_ONLY because we need a process wide descriptor as well, to message
-    params.flags |= IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_SUBMIT_ALL | IORING_SETUP_CQSIZE;
-    // SQPOLL rejects DEFER_TASKRUN (EINVAL) on some kernels/configurations.
-    if (sqpollCore < 0)
-    {
-      params.flags |= IORING_SETUP_DEFER_TASKRUN;
-    }
+    params.flags |= IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_SUBMIT_ALL | IORING_SETUP_CQSIZE | IORING_SETUP_DEFER_TASKRUN;
 
     if (workQueueFD > -1)
     {
@@ -2781,27 +2776,7 @@ public:
       params.wq_fd = workQueueFD;
     }
 
-    if (sqpollCore > -1) // if IORING_SETUP_ATTACH_WQ, don't specify sqpollCore so that we don't create an extra SQPOLL thread
-    {
-      params.flags |= IORING_SETUP_SQPOLL | IORING_SETUP_SQ_AFF;
-      params.sq_thread_cpu = sqpollCore;
-      params.sq_thread_idle = 7000; // how long it should busy poll for
-    }
-
     int initResult = initRingRetryingENOMEM(sqeCount, &ring, &params);
-    if (initResult < 0 && sqpollCore > -1 && requireSQPoll == false)
-    {
-      // Some kernels/configurations reject SQPOLL with this ring config.
-      // Fall back to a regular submit path instead of crash-looping.
-
-      params.flags &= ~(IORING_SETUP_SQPOLL | IORING_SETUP_SQ_AFF);
-      params.sq_thread_cpu = 0;
-      params.sq_thread_idle = 0;
-
-      memset(&ring, 0, sizeof(ring));
-      initResult = initRingRetryingENOMEM(sqeCount, &ring, &params);
-    }
-
     if (initResult < 0)
     {
       dprintf(
@@ -2846,6 +2821,14 @@ public:
       lifecycler->afterRing();
       writeCreateRingStage("worker:ring-after-lifecycle-afterRing");
     }
+  }
+
+  // The signature from when this took an SQPOLL core, for Prodigy, which also
+  // builds against the last Basics release. Both removed arguments are ignored.
+  // Remove this once Prodigy uses a release with the signature above.
+  static void createRing(uint32_t sqeCount, uint32_t cqeCount, uint32_t nFixedFiles, uint32_t nReserveFixedFiles, int workQueueFD, int, uint32_t nMsghdrPackages, bool = false, RingProcessIntegration requestedProcessIntegration = RingProcessIntegration::enabled)
+  {
+    createRing(sqeCount, cqeCount, nFixedFiles, nReserveFixedFiles, workQueueFD, nMsghdrPackages, requestedProcessIntegration);
   }
 
   static void printTimestamp(void)

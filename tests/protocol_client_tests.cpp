@@ -1353,7 +1353,7 @@ static bool ringSupported()
     Ring::lifecycler = nullptr;
     Ring::exit = false;
     Ring::shuttingDown = false;
-    Ring::createRing(32, 32, 8, 2, -1, -1, 8);
+    Ring::createRing(32, 32, 8, 2, -1, 8);
     Ring::shutdownForExec();
     _exit(0);
   }
@@ -1644,7 +1644,7 @@ static MultiCurlClient::Result runCurlTlsRequest(TestSuite& suite,
   Ring::shuttingDown = false;
   RingDispatcher::dispatcher = nullptr;
   RingDispatcher dispatcher;
-  Ring::createRing(128, 256, 8, 2, -1, -1, 8);
+  Ring::createRing(128, 256, 8, 2, -1, 8);
 
   CurlTlsScenario scenario;
   RingDispatcher::installMultiplexee(&scenario, &scenario);
@@ -1825,7 +1825,7 @@ static void testSSHClientLoopback(TestSuite& suite, bool& skipped)
   restoreRingDispatcher();
   Ring::exit = false;
   Ring::shuttingDown = false;
-  Ring::createRing(128, 256, 16, 4, -1, -1, 16);
+  Ring::createRing(128, 256, 16, 4, -1, 16);
 
   client.run("root"_ctv, String(sshd.clientKeyPath().c_str()), String(sshd.remoteFilePath("uploaded.txt").c_str()));
 
@@ -1879,7 +1879,7 @@ static void testSSHClientRejectsMismatchedHostKey(TestSuite& suite, bool& skippe
   restoreRingDispatcher();
   Ring::exit = false;
   Ring::shuttingDown = false;
-  Ring::createRing(128, 256, 16, 4, -1, -1, 16);
+  Ring::createRing(128, 256, 16, 4, -1, 16);
 
   client.run("root"_ctv, String(sshd.clientKeyPath().c_str()), String(sshd.remoteFilePath("uploaded.txt").c_str()));
 

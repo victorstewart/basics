@@ -114,7 +114,7 @@ static void runStallRing(StallInterface& interfacer)
   Ring::lifecycler = nullptr;
   Ring::exit = false;
   Ring::shuttingDown = false;
-  Ring::createRing(32, 64, 4, 2, -1, -1, 4);
+  Ring::createRing(32, 64, 4, 2, -1, 4);
   Ring::queueTimeout(&interfacer.fast);
   Ring::start();
   Ring::shutdownForExec();

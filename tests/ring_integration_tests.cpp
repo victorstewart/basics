@@ -114,7 +114,7 @@ static bool ringAndRingletSupported()
     Ring::exit = false;
     Ring::shuttingDown = false;
 
-    Ring::createRing(32, 32, 8, 2, -1, -1, 8);
+    Ring::createRing(32, 32, 8, 2, -1, 8);
     Ring::shutdownForExec();
 
     Ringlet ringlet(8, 8);
@@ -139,7 +139,7 @@ static bool ringAndRingletSupported()
 
 static void testShutdownClosesSignalFD(TestSuite& suite)
 {
-  Ring::createRing(32, 32, 8, 2, -1, -1, 8, false, RingProcessIntegration::isolatedWorker);
+  Ring::createRing(32, 32, 8, 2, -1, 8, RingProcessIntegration::isolatedWorker);
   const int signalFD = Ring::getFDFromFixedFileSlot(0);
   EXPECT_TRUE(suite, fcntl(signalFD, F_GETFD) >= 0);
   Ring::shutdownForExec();
@@ -177,7 +177,7 @@ static void testIsolatedWorkerRingPreservesProcessIntegration(TestSuite& suite)
     Ring::lifecycler = &lifecycle;
     Ring::exit = false;
     Ring::shuttingDown = false;
-    Ring::createRing(32, 32, 8, 2, -1, -1, 8, false,
+    Ring::createRing(32, 32, 8, 2, -1, 8,
                      RingProcessIntegration::isolatedWorker);
 
     struct sigaction afterAction = {};
@@ -272,7 +272,7 @@ static void testEarlyManagedSignalMaskReachesWorkersAndRing(TestSuite& suite)
     Ring::lifecycler = &lifecycle;
     Ring::exit = false;
     Ring::shuttingDown = false;
-    Ring::createRing(32, 32, 8, 2, -1, -1, 8);
+    Ring::createRing(32, 32, 8, 2, -1, 8);
     if (kill(getpid(), SIGTERM) != 0)
     {
       const char release = 'x';
@@ -973,7 +973,7 @@ static void testCompletionBatchCanQuiesceRing(TestSuite& suite)
   Ring::lifecycler = nullptr;
   Ring::exit = false;
   Ring::shuttingDown = false;
-  Ring::createRing(32, 32, 4, 2, -1, -1, 4);
+  Ring::createRing(32, 32, 4, 2, -1, 4);
   Ring::queueTimeout(&interfacer.wakeup);
   Ring::start();
   Ring::shutdownForExec();
@@ -1030,7 +1030,7 @@ static void testMultishotTimeoutCancellationIsTerminal(TestSuite& suite)
   Ring::lifecycler = nullptr;
   Ring::exit = false;
   Ring::shuttingDown = false;
-  Ring::createRing(32, 64, 4, 2, -1, -1, 4);
+  Ring::createRing(32, 64, 4, 2, -1, 4);
   Ring::queueTimeoutMultishot(&interfacer.repeating);
   Ring::submitPending();
   Ring::queueCancelTimeoutMultishot(&interfacer.repeating);
@@ -1077,7 +1077,7 @@ static void testTimeoutPacketCancelAndImmediateReuseIgnoresStaleCompletion(TestS
   Ring::lifecycler = nullptr;
   Ring::exit = false;
   Ring::shuttingDown = false;
-  Ring::createRing(32, 64, 4, 2, -1, -1, 4);
+  Ring::createRing(32, 64, 4, 2, -1, 4);
   interfacer.reused.setTimeoutMs(1000);
   Ring::queueTimeout(&interfacer.reused);
   Ring::submitPending();
@@ -1122,7 +1122,7 @@ static void testTimeoutAbandonmentAndQueuedDurationLifetime(TestSuite& suite)
   Ring::interfacer = &timers;
   Ring::lifecycler = nullptr;
   Ring::exit = Ring::shuttingDown = false;
-  Ring::createRing(32, 64, 4, 2, -1, -1, 4);
+  Ring::createRing(32, 64, 4, 2, -1, 4);
 
   // Both the initial SQE and the update may still await submission when
   // the owner dies. Neither their CQEs nor the remove may dispatch it.
@@ -1197,7 +1197,7 @@ static void testRingStartAdvancesCompletionBeforeExit(TestSuite& suite)
   Ring::lifecycler = nullptr;
   Ring::exit = false;
   Ring::shuttingDown = false;
-  Ring::createRing(32, 32, 4, 2, -1, -1, 4);
+  Ring::createRing(32, 32, 4, 2, -1, 4);
   Ring::queueTimeout(&interfacer.first);
   Ring::start();
   Ring::exit = false;
@@ -1303,7 +1303,7 @@ static void testShutdownCompletionReportsKernelResult(TestSuite& suite)
   Ring::lifecycler = nullptr;
   Ring::exit = false;
   Ring::shuttingDown = false;
-  Ring::createRing(32, 32, 4, 2, -1, -1, 4);
+  Ring::createRing(32, 32, 4, 2, -1, 4);
   Ring::installFDIntoFixedFileSlot(&interfacer.connectedSocket);
   Ring::installFDIntoFixedFileSlot(&interfacer.nonSocket);
   Ring::queueShutdown(&interfacer.connectedSocket);
@@ -1483,7 +1483,7 @@ static void testShutdownAfterSendReachesTcpPeerEof(TestSuite& suite)
   Ring::lifecycler = nullptr;
   Ring::exit = false;
   Ring::shuttingDown = false;
-  Ring::createRing(32, 32, 4, 2, -1, -1, 4);
+  Ring::createRing(32, 32, 4, 2, -1, 4);
   Ring::installFDIntoFixedFileSlot(&interfacer.stream);
   Ring::queueSend(&interfacer.stream);
   Ring::queueTimeout(&interfacer.deadline);
@@ -1569,7 +1569,7 @@ static void testCloseRetiresPendingShutdownWithoutStaleCallback(TestSuite& suite
   Ring::lifecycler = nullptr;
   Ring::exit = false;
   Ring::shuttingDown = false;
-  Ring::createRing(32, 32, 4, 2, -1, -1, 4);
+  Ring::createRing(32, 32, 4, 2, -1, 4);
   Ring::installFDIntoFixedFileSlot(&interfacer.socket);
   Ring::queueShutdown(&interfacer.socket);
   Ring::queueClose(&interfacer.socket);
@@ -1660,7 +1660,7 @@ static void runRingScenario(TestSuite& suite)
   Ring::exit = false;
   Ring::shuttingDown = false;
 
-  Ring::createRing(128, 256, 16, 4, -1, -1, 16);
+  Ring::createRing(128, 256, 16, 4, -1, 16);
   Ring::installFDIntoFixedFileSlot(&interfacer.listener);
   Ring::installFDIntoFixedFileSlot(&interfacer.multishotListener);
   Ring::queueAccept(&interfacer.listener);
@@ -1701,7 +1701,7 @@ static void testRawFDPollReadinessCancellationAndRace(TestSuite& suite)
   Ring::lifecycler = nullptr;
   Ring::exit = false;
   Ring::shuttingDown = false;
-  Ring::createRing(256, 512, 8, 2, -1, -1, 8);
+  Ring::createRing(256, 512, 8, 2, -1, 8);
 
   EXPECT_EQ(suite, Ring::queueRawFDPoll(nullptr, 1, STDIN_FILENO, POLLIN), Ring::invalidRawPollTicket);
   EXPECT_EQ(suite, Ring::queueRawFDPoll(&interfacer, 1, -1, POLLIN), Ring::invalidRawPollTicket);
@@ -1863,7 +1863,7 @@ static void testCanceledWaitidReachesOwner(TestSuite& suite)
   Ring::lifecycler = nullptr;
   Ring::exit = false;
   Ring::shuttingDown = false;
-  Ring::createRing(32, 32, 8, 2, -1, -1, 8);
+  Ring::createRing(32, 32, 8, 2, -1, 8);
   Ring::queueWaitid(&target, P_PID, id_t(child));
   Ring::queueCancel(&target, Ring::Operation::waitid);
   Ring::queueTimeout(&target.deadline);
@@ -1892,7 +1892,7 @@ static void testDuplicateQueueCloseIsIdempotent(TestSuite& suite)
   Ring::exit = false;
   Ring::shuttingDown = false;
 
-  Ring::createRing(64, 64, 8, 4, -1, -1, 8);
+  Ring::createRing(64, 64, 8, 4, -1, 8);
   Ring::installFDIntoFixedFileSlot(&interfacer.socket);
   Ring::queueTimeout(&interfacer.deadline);
   Ring::queueClose(&interfacer.socket);
@@ -1979,7 +1979,7 @@ static void testCloseWaitsForPriorGenerationTimedRecvBeforeAddressReuse(TestSuit
   Ring::lifecycler = nullptr;
   Ring::exit = false;
   Ring::shuttingDown = false;
-  Ring::createRing(2, 64, 8, 4, -1, -1, 8);
+  Ring::createRing(2, 64, 8, 4, -1, 8);
   Ring::installFDIntoFixedFileSlot(&interfacer.stream);
   Ring::queueRecv(&interfacer.stream, 60'000);
   interfacer.recvStorage = interfacer.stream.rBuffer.pTail();
@@ -2133,7 +2133,7 @@ static void testSharedReceiveServesMoreStreamsThanBuffers(TestSuite& suite)
     Ring::lifecycler = nullptr;
     Ring::exit = false;
     Ring::shuttingDown = false;
-    Ring::createRing(1024, 2048, nStreams + 8, nStreams + 4, -1, -1, 8);
+    Ring::createRing(1024, 2048, nStreams + 8, nStreams + 4, -1, 8);
     for (auto& stream : interfacer.streams)
     {
       Ring::installFDIntoFixedFileSlot(stream.get());
@@ -2219,7 +2219,7 @@ static void testLinkedRecvTimeoutSurvivesFullSubmissionQueue(TestSuite& suite)
     Ring::lifecycler = nullptr;
     Ring::exit = false;
     Ring::shuttingDown = false;
-    Ring::createRing(2, 32, 8, 4, -1, -1, 8, false, RingProcessIntegration::isolatedWorker);
+    Ring::createRing(2, 32, 8, 4, -1, 8, RingProcessIntegration::isolatedWorker);
     Ring::queueTimeout(&interfacer.guard);
     Ring::queueRecv(&interfacer.stream, 50);
     Ring::start();
@@ -2281,7 +2281,7 @@ static void testQueueCancelAllSupportsRawAndFixedSocketFDs(TestSuite& suite)
       Ring::lifecycler = nullptr;
       Ring::exit = false;
       Ring::shuttingDown = false;
-      Ring::createRing(2, 32, 8, 4, -1, -1, 8);
+      Ring::createRing(2, 32, 8, 4, -1, 8);
       if (fixedFile)
       {
         Ring::installFDIntoFixedFileSlot(&interfacer.stream);
@@ -2365,7 +2365,7 @@ static void testCloseRetiresPendingAcceptWithoutConnection(TestSuite& suite)
   Ring::lifecycler = nullptr;
   Ring::exit = false;
   Ring::shuttingDown = false;
-  Ring::createRing(32, 32, 8, 4, -1, -1, 8);
+  Ring::createRing(32, 32, 8, 4, -1, 8);
   Ring::installFDIntoFixedFileSlot(&interfacer.listener);
   Ring::queueAccept(&interfacer.listener);
   Ring::queueTimeout(&interfacer.closeTrigger);
@@ -2413,7 +2413,7 @@ static void testAcceptedCloseRawReturnsDynamicSlot(TestSuite& suite)
   Ring::exit = false;
   Ring::shuttingDown = false;
 
-  Ring::createRing(32, 32, 5, 4, -1, -1, 8);
+  Ring::createRing(32, 32, 5, 4, -1, 8);
   Ring::installFDIntoFixedFileSlot(&interfacer.listener);
   Ring::queueTimeout(&interfacer.deadline);
   Ring::queueAccept(&interfacer.listener);
@@ -2478,7 +2478,7 @@ static void testQueuedSendDrainsFramesBehindCompletedHandshake(TestSuite& suite)
   Ring::exit = false;
   Ring::shuttingDown = false;
 
-  Ring::createRing(128, 256, 16, 4, -1, -1, 16);
+  Ring::createRing(128, 256, 16, 4, -1, 16);
   Ring::installFDIntoFixedFileSlot(&interfacer.listener);
   Ring::queueTimeout(&interfacer.deadline);
   Ring::queueAccept(&interfacer.listener);
@@ -2572,7 +2572,7 @@ static void testTimedRecvCloseReuseStress(TestSuite& suite)
     Ring::exit = false;
     Ring::shuttingDown = false;
 
-    Ring::createRing(128, 256, 16, 4, -1, -1, 16);
+    Ring::createRing(128, 256, 16, 4, -1, 16);
     Ring::installFDIntoFixedFileSlot(&interfacer.listener);
     Ring::queueTimeout(&interfacer.deadline);
     Ring::queueAccept(&interfacer.listener);
@@ -2698,7 +2698,7 @@ static void testRingMessageSenderErrorReportsInvalidTarget(TestSuite& suite)
     Ring::exit = false;
     Ring::shuttingDown = false;
 
-    Ring::createRing(32, 32, 8, 2, -1, -1, 8);
+    Ring::createRing(32, 32, 8, 2, -1, 8);
 
     String *rejected = new TrackedString(rejectedDestroyed);
     String *invalid = new TrackedString(invalidDestroyed);
