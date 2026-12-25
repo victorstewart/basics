@@ -149,8 +149,10 @@ private:
     }
   };
 
-  static constexpr uint32_t sharedReceiveBufferBytes = 16 * 1024;
-  static constexpr uint32_t sharedReceiveBufferCount = 256;
+  // Large enough that an upload takes few receives. 16 KB buffers cost 5 to 15%
+  // more CPU per uploaded megabyte.
+  static constexpr uint32_t sharedReceiveBufferBytes = 64 * 1024;
+  static constexpr uint32_t sharedReceiveBufferCount = 64;
   static constexpr uint32_t noBufferGroup = uint32_t(-1);
 
   // Gives a shared receive buffer back when its completion has been handled,

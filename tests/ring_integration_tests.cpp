@@ -2012,7 +2012,7 @@ static void testSharedReceiveServesMoreStreamsThanBuffers(TestSuite& suite)
   // Every stream has bytes waiting, so the first pass takes every shared buffer
   // and the streams left over must try again without losing any.
   static constexpr uint32_t nStreams = 300;
-  static constexpr uint32_t nBytes = 40'000;
+  static constexpr uint32_t nBytes = 100'000;
 
   struct SharedReceiveInterface final : RingInterface
   {
