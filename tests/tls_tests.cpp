@@ -167,6 +167,20 @@ static void testContextLoadingAndStaticConfiguration(TestSuite& suite)
   clearBasicsCtx();
 }
 
+// Neither BIO of a connection with nothing in flight holds a large buffer.
+static bool holdsLittle(TLSBase& connection)
+{
+  for (BIO *bio : {SSL_get_rbio(connection.ssl), SSL_get_wbio(connection.ssl)})
+  {
+    BUF_MEM *held = nullptr;
+    if (BIO_ctrl_pending(bio) != 0 || BIO_get_mem_ptr(bio, &held) != 1 || held->max > 1024)
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
 static void testHandshakeDataFlowAndReset(TestSuite& suite)
 {
   TLSMaterial peerA = readPeerMaterial("peer-a");
@@ -338,6 +352,8 @@ static void testDecryptFromSeparateBuffer(TestSuite& suite)
     Buffer serverWire(0, MemoryType::heap);
     Buffer serverPlain(0, MemoryType::heap);
     EXPECT_TRUE(suite, negotiateTLS(client, clientWire, clientPlain, server, serverWire, serverPlain));
+    EXPECT_TRUE(suite, holdsLittle(client));
+    EXPECT_TRUE(suite, holdsLittle(server));
 
     // The pieces split records, so the last bytes of a record can release far
     // more plaintext than arrived with them.
@@ -356,6 +372,8 @@ static void testDecryptFromSeparateBuffer(TestSuite& suite)
     EXPECT_TRUE(suite,
                 serverPlain.outstandingBytes() == payload.size() &&
                     std::memcmp(serverPlain.pHead(), payload.data(), payload.size()) == 0);
+    EXPECT_TRUE(suite, holdsLittle(client));
+    EXPECT_TRUE(suite, holdsLittle(server));
   }
 
   freeCtx(serverContext);

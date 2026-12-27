@@ -50,6 +50,39 @@ public:
 	    }
 	  }
 
+  // The memory of both buffers, used or not.
+  uint64_t heldBytes(void) const
+  {
+    return reservedBytes() + other.reservedBytes();
+  }
+
+  // Moves the outstanding bytes to a buffer of their own size once they fill
+  // less than half of the memory held, so that a large message leaving slowly
+  // gives its memory back on the way. Moves them to offset 0, so call it only
+  // between whole frames.
+  void releaseConsumedCapacityAbove(uint64_t retainedCapacity)
+  {
+    if (sendInFlight || heldBytes() <= retainedCapacity)
+    {
+      return;
+    }
+    // Left over from growing.
+    other.reset();
+    const uint64_t outstanding = outstandingBytes();
+    if (blockCapacity(outstanding) > reservedBytes() / 2)
+    {
+      return;
+    }
+    if (other.reserve(blockCapacity(outstanding)) == false)
+    {
+      return;
+    }
+    other.append(pHead(), outstanding);
+    Buffer::reset();
+    swap();
+    isBase = !isBase;
+  }
+
   void clear(void)
   {
     Buffer::clear();
