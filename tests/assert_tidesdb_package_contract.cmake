@@ -23,7 +23,7 @@ string(FIND "${_basics_package_depofile}" "DEPENDS libcurl VERSION 8.23.0" _basi
 string(FIND "${_basics_package_depofile}" "libcurl::libcurl" _basics_libcurl_link_index)
 string(FIND "${_basics_package_depofile}" "DEPENDS libssh2 VERSION 1.11.1.20261118.202856" _basics_libssh2_depends_index)
 string(FIND "${_basics_package_depofile}" "libssh2::libssh2" _basics_libssh2_link_index)
-string(FIND "${_basics_package_depofile}" "DEPENDS liburing VERSION 2.14" _basics_liburing_depends_index)
+string(FIND "${_basics_package_depofile}" "DEPENDS liburing VERSION 2.15" _basics_liburing_depends_index)
 string(FIND "${_basics_package_depofile}" "liburing::liburing::" _basics_liburing_link_index)
 
 foreach(_basics_forbidden_surface_token IN ITEMS

@@ -2166,6 +2166,159 @@ static void testSharedReceiveServesMoreStreamsThanBuffers(TestSuite& suite)
   }
 }
 
+static void testIncrementalBuffersKeepHeldReceives(TestSuite& suite)
+{
+  // Two small buffers serve far more datagrams than they have room for, while
+  // the handler holds several and gives them back newest first. A held receive
+  // must never be overwritten, and small ones must share a buffer.
+  static constexpr uint32_t nDatagrams = 2000;
+  static constexpr uint32_t nBurst = 40;
+  static constexpr uint32_t nHeld = 7;
+  static constexpr uint32_t largestPayload = 1200;
+  static constexpr uint32_t largestReceive = sizeof(struct io_uring_recvmsg_out) + sizeof(struct sockaddr_storage) + largestPayload;
+
+  struct Receiver final : public UDPSocket, public RecvmsgMultishoter
+  {
+  };
+
+  struct HeldReceive
+  {
+    struct io_uring_recvmsg_out *message;
+    int result;
+    uint32_t sequence;
+  };
+
+  struct IncrementalInterface final : RingInterface
+  {
+    Receiver receiver;
+    TimeoutPacket deadline;
+    std::vector<HeldReceive> held;
+    int sender = -1;
+    uint32_t sent = 0;
+    uint32_t received = 0;
+    uint32_t wrong = 0;
+    uint32_t shared = 0;
+    uint32_t outOfBuffers = 0;
+    const uint8_t *previousEnd = nullptr;
+    bool deadlineFired = false;
+
+    static uint32_t payloadBytes(uint32_t sequence)
+    {
+      return 4 + (sequence * 131) % (largestPayload - 3);
+    }
+
+    void sendBurst(void)
+    {
+      uint8_t payload[largestPayload];
+      for (uint32_t index = 0; index < nBurst && sent < nDatagrams; ++index, ++sent)
+      {
+        std::memset(payload, uint8_t(sent * 7), sizeof(payload));
+        std::memcpy(payload, &sent, sizeof(sent));
+        wrong += ::send(sender, payload, payloadBytes(sent), 0) != ssize_t(payloadBytes(sent));
+      }
+    }
+
+    void release(void)
+    {
+      while (held.empty() == false)
+      {
+        const HeldReceive receive = held.back();
+        held.pop_back();
+        uint32_t sequence = 0;
+        const uint32_t bytes = io_uring_recvmsg_payload_length(receive.message, receive.result, &receiver.msgh);
+        const uint8_t *payload = static_cast<const uint8_t *>(io_uring_recvmsg_payload(receive.message, &receiver.msgh));
+        std::memcpy(&sequence, payload, sizeof(sequence));
+        wrong += sequence != receive.sequence || bytes != payloadBytes(receive.sequence);
+        for (uint32_t offset = sizeof(sequence); offset < bytes; ++offset)
+        {
+          wrong += payload[offset] != uint8_t(receive.sequence * 7);
+        }
+        Ring::relinquishBufferToRing(&receiver, reinterpret_cast<uint8_t *>(receive.message));
+      }
+    }
+
+    void recvmsgMultishotHandler(void *, struct io_uring_recvmsg_out *message, int result, bool mustRefresh) override
+    {
+      if (message != nullptr)
+      {
+        const uint8_t *start = reinterpret_cast<const uint8_t *>(message);
+        shared += start == previousEnd;
+        previousEnd = start + result;
+        held.push_back({message, result, received++});
+      }
+      else if (result == -ENOBUFS)
+      {
+        ++outOfBuffers;
+      }
+      else
+      {
+        ++wrong;
+      }
+
+      if (held.size() == nHeld || mustRefresh || received == sent)
+      {
+        release();
+      }
+      if (received == nDatagrams)
+      {
+        Ring::exit = true;
+        return;
+      }
+      if (mustRefresh)
+      {
+        Ring::queueRecvmsgMultishot(&receiver);
+      }
+      if (received == sent)
+      {
+        sendBurst();
+      }
+    }
+
+    void timeoutHandler(TimeoutPacket *packet, int result) override
+    {
+      if (packet == &deadline && result == -ETIME)
+      {
+        deadlineFired = true;
+        Ring::exit = true;
+      }
+    }
+  } interfacer;
+
+  interfacer.receiver.setIPVersion(AF_INET);
+  interfacer.receiver.setSaddr("127.0.0.1"_ctv, 0);
+  interfacer.receiver.bind();
+  interfacer.receiver.msgh.msg_namelen = sizeof(struct sockaddr_storage);
+  interfacer.sender = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  sockaddr_in address = {};
+  socklen_t addressBytes = sizeof(address);
+  EXPECT_EQ(suite, ::getsockname(interfacer.receiver.fd, reinterpret_cast<sockaddr *>(&address), &addressBytes), 0);
+  EXPECT_EQ(suite, ::connect(interfacer.sender, reinterpret_cast<sockaddr *>(&address), addressBytes), 0);
+
+  Ring::interfacer = &interfacer;
+  Ring::lifecycler = nullptr;
+  Ring::exit = false;
+  Ring::shuttingDown = false;
+  Ring::createRing(64, 256, 8, 4, -1, 4);
+  Ring::installFDIntoFixedFileSlot(&interfacer.receiver);
+  interfacer.receiver.bgid = Ring::createBufferRing(4096, 2, largestReceive);
+  Ring::queueRecvmsgMultishot(&interfacer.receiver);
+  interfacer.deadline.setTimeoutSeconds(20);
+  Ring::queueTimeout(&interfacer.deadline);
+  interfacer.sendBurst();
+  Ring::start();
+  Ring::shutdownForExec();
+  Ring::interfacer = nullptr;
+  Ring::exit = false;
+  Ring::shuttingDown = false;
+  ::close(interfacer.sender);
+
+  EXPECT_FALSE(suite, interfacer.deadlineFired);
+  EXPECT_EQ(suite, interfacer.received, nDatagrams);
+  EXPECT_EQ(suite, interfacer.wrong, uint32_t(0));
+  EXPECT_TRUE(suite, interfacer.shared > nDatagrams / 4);
+  EXPECT_TRUE(suite, interfacer.outOfBuffers > 0);
+}
+
 static void testLinkedRecvTimeoutSurvivesFullSubmissionQueue(TestSuite& suite)
 {
   // The recv SQE takes the last free SQ slot. Its LINK_TIMEOUT must still be
@@ -2802,6 +2955,11 @@ int main()
     testSharedReceiveServesMoreStreamsThanBuffers(suite);
     return suite.finish("ring integration tests");
   }
+  if (std::getenv("BASICS_TEST_INCREMENTAL_BUFFERS") != nullptr)
+  {
+    testIncrementalBuffersKeepHeldReceives(suite);
+    return suite.finish("ring integration tests");
+  }
   if (std::getenv("BASICS_TEST_LINKED_TIMEOUT_FULL_SQ") != nullptr)
   {
     testLinkedRecvTimeoutSurvivesFullSubmissionQueue(suite);
@@ -2823,6 +2981,7 @@ int main()
   testQueueCancelAllSupportsRawAndFixedSocketFDs(suite);
   testLinkedRecvTimeoutSurvivesFullSubmissionQueue(suite);
   testSharedReceiveServesMoreStreamsThanBuffers(suite);
+  testIncrementalBuffersKeepHeldReceives(suite);
   testRawFDPollReadinessCancellationAndRace(suite);
   testRingletSendRecvAndTimeout(suite);
   testCanceledWaitidReachesOwner(suite);

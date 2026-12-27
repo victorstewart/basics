@@ -3,6 +3,7 @@
 #include "tests/test_support.h"
 
 #include <arpa/inet.h>
+#include <netinet/tcp.h>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -47,6 +48,7 @@ struct Options {
   std::string scenario = "ring-loopback";
   uint32_t iterations = 128;
   uint32_t payloadBytes = 64 * 1024;
+  uint32_t connections = 64;
 };
 
 static void printUsage(const char *argv0)
@@ -54,7 +56,7 @@ static void printUsage(const char *argv0)
   std::cerr
       << "Usage:\n"
       << "  " << argv0 << " --list-scenarios\n"
-      << "  " << argv0 << " [--scenario ring-loopback] [--iterations n] [--payload-bytes n]\n";
+      << "  " << argv0 << " [--scenario ring-loopback|ring-echo] [--iterations n] [--payload-bytes n] [--connections n]\n";
 }
 
 static uint64_t parseUnsigned(const char *flag, const char *value)
@@ -113,8 +115,21 @@ static Options parseOptions(int argc, char **argv)
       throw std::runtime_error("--payload-bytes must be greater than 0");
       }
     }
+    else if (argument == "--connections")
+    {
+      if (index + 1 >= argc)
+      {
+        throw std::runtime_error("--connections requires a value");
+      }
+      options.connections = static_cast<uint32_t>(parseUnsigned("--connections", argv[++index]));
+      if (options.connections == 0 || options.connections > 1000)
+      {
+        throw std::runtime_error("--connections must be from 1 to 1000");
+      }
+    }
     else if (argument == "--list-scenarios")
     {
+      std::cout << "ring-echo\t64-byte requests and replies on --connections TCP connections.\n";
       std::cout << "ring-loopback\tLoopback TCP accept/recv/send/close through Ring and TCPStream.\n";
       std::exit(0);
     }
@@ -461,6 +476,145 @@ static uint64_t runRingLoopbackProfile(uint32_t iterations, uint32_t payloadByte
   return completedBytes;
 }
 
+struct RingEchoInterface final : RingInterface {
+
+  std::vector<std::unique_ptr<TCPStream>> streams;
+  uint64_t remainingReceives = 0;
+  bool failed = false;
+
+  void recvHandler(void *socket, int result) override
+  {
+    TCPStream *stream = static_cast<TCPStream *>(socket);
+    stream->pendingRecv = false;
+    if (result <= 0)
+    {
+      failed = true;
+      Ring::exit = true;
+      return;
+    }
+
+    stream->rBuffer.advance(result);
+    if (stream->rBuffer.outstandingBytes() == 64)
+    {
+      stream->wBuffer.append(stream->rBuffer.pHead(), 64);
+      stream->rBuffer.reset();
+      Ring::queueSend(stream);
+    }
+    Ring::queueRecv(stream);
+  }
+
+  void sendHandler(void *socket, int result) override
+  {
+    TCPStream *stream = static_cast<TCPStream *>(socket);
+    stream->pendingSend = false;
+    stream->pendingSendBytes = 0;
+    stream->wBuffer.noteSendCompleted();
+    if (result != 64)
+    {
+      failed = true;
+      Ring::exit = true;
+      return;
+    }
+    stream->wBuffer.consume(64, true);
+    if (--remainingReceives == 0)
+    {
+      Ring::exit = true;
+    }
+  }
+};
+
+// Clients on `connections` TCP connections each send 64 bytes and wait for the
+// reply. Prints the Ring thread's own CPU time for one round trip.
+static uint64_t runRingEchoProfile(uint32_t rounds, uint32_t connections)
+{
+  RingEchoInterface interfacer;
+  interfacer.remainingReceives = uint64_t(rounds) * connections;
+  const int listener = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  sockaddr_in address = {};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t addressBytes = sizeof(address);
+  if (::bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0 ||
+      ::listen(listener, 1024) != 0 ||
+      ::getsockname(listener, reinterpret_cast<sockaddr *>(&address), &addressBytes) != 0)
+  {
+    throw std::runtime_error("ring-echo listener failed");
+  }
+
+  std::vector<int> clients;
+  const int noDelay = 1;
+  for (uint32_t index = 0; index < connections; ++index)
+  {
+    const int client = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (::connect(client, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0)
+    {
+      throw std::runtime_error("ring-echo connect failed");
+    }
+    const int accepted = ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+    setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &noDelay, sizeof(noDelay));
+    setsockopt(accepted, IPPROTO_TCP, TCP_NODELAY, &noDelay, sizeof(noDelay));
+    clients.push_back(client);
+    interfacer.streams.push_back(std::make_unique<TCPStream>());
+    interfacer.streams.back()->fd = accepted;
+    interfacer.streams.back()->rBuffer.reserve(4096);
+    interfacer.streams.back()->wBuffer.reserve(4096);
+  }
+
+  Ring::interfacer = &interfacer;
+  Ring::lifecycler = nullptr;
+  Ring::exit = false;
+  Ring::shuttingDown = false;
+  Ring::createRing(4096, 32'768, connections + 64, connections + 4, -1, 8);
+  for (auto& stream : interfacer.streams)
+  {
+    Ring::installFDIntoFixedFileSlot(stream.get());
+    Ring::queueRecv(stream.get());
+  }
+
+  std::thread client([&]() {
+    uint8_t bytes[64] = {};
+    for (uint32_t round = 0; round < rounds; ++round)
+    {
+      for (int fd : clients)
+      {
+        (void)::send(fd, bytes, sizeof(bytes), 0);
+      }
+      for (int fd : clients)
+      {
+        (void)::recv(fd, bytes, sizeof(bytes), MSG_WAITALL);
+      }
+    }
+  });
+
+  timespec before = {};
+  timespec after = {};
+  timespec wallBefore = {};
+  timespec wallAfter = {};
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &before);
+  clock_gettime(CLOCK_MONOTONIC, &wallBefore);
+  Ring::start();
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &after);
+  clock_gettime(CLOCK_MONOTONIC, &wallAfter);
+  client.join();
+  Ring::shutdownForExec();
+  Ring::interfacer = nullptr;
+  for (int fd : clients)
+  {
+    ::close(fd);
+  }
+  ::close(listener);
+  if (interfacer.failed)
+  {
+    throw std::runtime_error("ring-echo failed");
+  }
+
+  const double trips = double(rounds) * connections;
+  std::cout << "cpu_ns_per_round_trip=" << (double(after.tv_sec - before.tv_sec) * 1e9 + double(after.tv_nsec - before.tv_nsec)) / trips
+            << " wall_ns_per_round_trip=" << (double(wallAfter.tv_sec - wallBefore.tv_sec) * 1e9 + double(wallAfter.tv_nsec - wallBefore.tv_nsec)) / trips
+            << ' ';
+  return uint64_t(trips) * 128;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -473,6 +627,10 @@ int main(int argc, char **argv)
     if (options.scenario == "ring-loopback")
     {
       processedBytes = runRingLoopbackProfile(options.iterations, options.payloadBytes);
+    }
+    else if (options.scenario == "ring-echo")
+    {
+      processedBytes = runRingEchoProfile(options.iterations, options.connections);
     }
     else
     {

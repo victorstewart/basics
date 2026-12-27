@@ -138,6 +138,58 @@ private:
     uint32_t bgid;
     uint8_t *buffer_base;
 
+    // Only for a ring the kernel fills incrementally: one entry per buffer.
+    struct Fill {
+
+      uint32_t filled = 0; // where the next receive starts
+      uint32_t held = 0; // receives not yet given back
+      bool finished = false; // the kernel has moved on to another buffer
+    };
+    std::unique_ptr<Fill[]> fills;
+
+    // The bytes a completion delivered.
+    uint8_t *receivedBy(const struct io_uring_cqe *cqe)
+    {
+      const uint32_t index = cqe->flags >> IORING_CQE_BUFFER_SHIFT;
+      if (index >= count)
+      {
+        std::abort();
+      }
+      if (fills == nullptr)
+      {
+        return bufferAtIndex(index);
+      }
+
+      Fill& fill = fills[index];
+      uint8_t *received = bufferAtIndex(index) + fill.filled;
+      fill.filled += cqe->res > 0 ? uint32_t(cqe->res) : 0;
+      fill.held += 1;
+      fill.finished = (cqe->flags & IORING_CQE_F_BUF_MORE) == 0;
+      return received;
+    }
+
+    // True once nothing uses the buffer any more, so the kernel can have it.
+    bool release(uint32_t index)
+    {
+      if (fills == nullptr)
+      {
+        return true;
+      }
+
+      Fill& fill = fills[index];
+      if (fill.held == 0)
+      {
+        std::abort();
+      }
+      fill.held -= 1;
+      if (fill.held > 0 || fill.finished == false)
+      {
+        return false;
+      }
+      fill = {};
+      return true;
+    }
+
     uint8_t *bufferAtIndex(uint32_t index) const
     {
       return buffer_base + index * bufferSize;
@@ -239,9 +291,6 @@ private:
 
     TimeoutPacket *packet = nullptr;
     Operation operation = Operation::timeout;
-    // The kernel can still be reading the SQE after the packet is reused.
-    // Keep the duration stable across tracking-table growth until its CQE.
-    std::unique_ptr<__kernel_timespec> duration;
   };
 
   struct RawPollTracking {
@@ -420,7 +469,22 @@ private:
     sqe->user_data = getUserDataFor(op, object, tag);
   }
 
-  static uint64_t issueTimeoutTracking(TimeoutPacket *packet, Operation operation, __kernel_timespec *&duration)
+  // The kernel takes a timer's length from the SQE itself (Linux 7.1), so no
+  // timespec has to outlive the submission. A length past what the kernel can
+  // hold waits as long as it can, and a negative one still fails with -EINVAL.
+  static uint64_t immediateTimeout(const __kernel_timespec& timeout)
+  {
+    if (timeout.tv_sec < 0 || timeout.tv_nsec < 0) return uint64_t(-1);
+    uint64_t nanoseconds = 0;
+    if (__builtin_mul_overflow(uint64_t(timeout.tv_sec), uint64_t(1'000'000'000), &nanoseconds) ||
+        __builtin_add_overflow(nanoseconds, uint64_t(timeout.tv_nsec), &nanoseconds) || nanoseconds > uint64_t(INT64_MAX))
+    {
+      return uint64_t(INT64_MAX);
+    }
+    return nanoseconds;
+  }
+
+  static uint64_t issueTimeoutTracking(TimeoutPacket *packet, Operation operation)
   {
     uint64_t userData = 0;
     do
@@ -435,10 +499,8 @@ private:
     }
     while (timeoutTrackingByUserData.contains(userData));
 
-    auto copy = std::make_unique<__kernel_timespec>(packet->timeout);
-    duration = copy.get();
     const bool update = operation == Operation::timeoutUpdate;
-    timeoutTrackingByUserData.emplace(userData, TimeoutTracking {update ? nullptr : packet, operation, std::move(copy)});
+    timeoutTrackingByUserData.emplace(userData, TimeoutTracking {update ? nullptr : packet, operation});
     if (!update)
     {
       auto [active, inserted] = activeTimeoutUserDataByPacket.emplace(packet, userData);
@@ -1080,7 +1142,8 @@ private:
   static void appendTimeoutMs(T *socket, uint64_t timeoutMs, Operation linkedOp, struct io_uring_sqe *sqe)
   {
     socket->timeout.setTimeoutMs(timeoutMs);
-    io_uring_prep_link_timeout(sqe, (struct __kernel_timespec *)&(socket->timeout), 0);
+    io_uring_prep_link_timeout(sqe, nullptr, IORING_TIMEOUT_IMMEDIATE_ARG);
+    sqe->addr = immediateTimeout(socket->timeout.timeout);
     sqe->user_data = issueLinkTimeoutTracking(socketIdentity(socket), socket->ioGeneration, linkedOp);
 
     if (std::getenv("BASICS_RING_TRACE_LINK_TIMEOUT"))
@@ -1115,18 +1178,18 @@ public:
   static void queueTimeout(TimeoutPacket *payload)
   {
     struct io_uring_sqe *sqe = getSQESafe();
-    __kernel_timespec *duration;
-    const uint64_t ticket = issueTimeoutTracking(payload, Operation::timeout, duration);
-    io_uring_prep_timeout(sqe, duration, 0, IORING_TIMEOUT_BOOTTIME);
+    const uint64_t ticket = issueTimeoutTracking(payload, Operation::timeout);
+    io_uring_prep_timeout(sqe, nullptr, 0, IORING_TIMEOUT_BOOTTIME | IORING_TIMEOUT_IMMEDIATE_ARG);
+    sqe->addr = immediateTimeout(payload->timeout);
     sqe->user_data = ticket;
   }
 
   static void queueTimeoutMultishot(TimeoutPacket *payload)
   {
     struct io_uring_sqe *sqe = getSQESafe();
-    __kernel_timespec *duration;
-    const uint64_t ticket = issueTimeoutTracking(payload, Operation::timeoutMultishot, duration);
-    io_uring_prep_timeout(sqe, duration, 0, IORING_TIMEOUT_BOOTTIME | IORING_TIMEOUT_MULTISHOT);
+    const uint64_t ticket = issueTimeoutTracking(payload, Operation::timeoutMultishot);
+    io_uring_prep_timeout(sqe, nullptr, 0, IORING_TIMEOUT_BOOTTIME | IORING_TIMEOUT_MULTISHOT | IORING_TIMEOUT_IMMEDIATE_ARG);
+    sqe->addr = immediateTimeout(payload->timeout);
     sqe->user_data = ticket;
   }
 
@@ -1140,9 +1203,9 @@ public:
       setUserData(sqe, Operation::cancel, nullptr);
       return;
     }
-    __kernel_timespec *duration;
-    const uint64_t ticket = issueTimeoutTracking(payload, Operation::timeoutUpdate, duration);
-    io_uring_prep_timeout_update(sqe, duration, target, 0);
+    const uint64_t ticket = issueTimeoutTracking(payload, Operation::timeoutUpdate);
+    io_uring_prep_timeout_update(sqe, nullptr, target, IORING_TIMEOUT_IMMEDIATE_ARG);
+    sqe->addr2 = immediateTimeout(payload->timeout);
     sqe->user_data = ticket;
   }
 
@@ -2547,8 +2610,18 @@ public:
     }
   }
 
-  static uint32_t createBufferRing(uint32_t bufferSize, uint32_t count)
+  // With a largestReceive, the kernel packs receives one after another into
+  // each buffer and moves to the next once fewer than largestReceive bytes are
+  // left, so a small receive costs only its own size (Linux 7.1). Receives
+  // then start at any address, not an aligned one. Each is still given back
+  // with relinquishBufferToRing, in any order.
+  static uint32_t createBufferRing(uint32_t bufferSize, uint32_t count, uint32_t largestReceive = 0)
   {
+    if (largestReceive > bufferSize)
+    {
+      std::abort();
+    }
+
     uint32_t bgid = bufferRingsByBgid.size();
 
     BufferRing& bufferRing = bufferRingsByBgid[bgid];
@@ -2565,6 +2638,12 @@ public:
     buf_reg.ring_addr = (unsigned long)bufferRing.ring;
     buf_reg.ring_entries = count;
     buf_reg.bgid = bgid;
+    if (largestReceive > 0)
+    {
+      bufferRing.fills = std::make_unique<BufferRing::Fill[]>(count);
+      buf_reg.flags = IOU_PBUF_RING_INC;
+      buf_reg.min_left = largestReceive;
+    }
 
     int registerResult = io_uring_register_buf_ring(&ring, &buf_reg, 0);
     if (registerResult != 0)
@@ -2592,7 +2671,11 @@ public:
     BufferRing& bufferRing = ringIt->second;
 
     uint32_t bufferIndex = bufferRing.indexForBuffer(buffer);
-    io_uring_buf_ring_add(bufferRing.ring, buffer, bufferRing.bufferSize, bufferIndex, io_uring_buf_ring_mask(bufferRing.count), 0);
+    if (bufferRing.release(bufferIndex) == false)
+    {
+      return;
+    }
+    io_uring_buf_ring_add(bufferRing.ring, bufferRing.bufferAtIndex(bufferIndex), bufferRing.bufferSize, bufferIndex, io_uring_buf_ring_mask(bufferRing.count), 0);
 
     io_uring_buf_ring_advance(bufferRing.ring, 1); // 1 buffer
   }
@@ -2617,26 +2700,19 @@ public:
     {
       std::abort();
     }
-    BufferRing& bufferRing = ringIt->second;
-    const uint32_t bufferIndex = cqe->flags >> IORING_CQE_BUFFER_SHIFT;
-    if (bufferIndex >= bufferRing.count)
-    {
-      std::abort();
-    }
-    relinquishBufferToRing(tracking.bgid, bufferRing.bufferAtIndex(bufferIndex));
+    relinquishBufferToRing(tracking.bgid, ringIt->second.receivedBy(cqe));
   }
 
-  // Linux bug workaround. In Linux 7.3, io_region_allocate_pages() (which
+  // Linux bug workaround. From Linux 6.14, io_region_allocate_pages() (which
   // allocates the SQ/CQ ring region) first tries one high-order compound
   // allocation. When fragmentation defeats it, the non-compound fallback calls
   // alloc_pages_bulk_node() with GFP_KERNEL_ACCOUNT. Under memcg accounting
   // the bulk allocator fills only one page, so any multi-page ring setup
   // returns -ENOMEM even when the cgroup has ample room. Upstream fixed it in
   // 68477e4c562e ("io_uring/memmap: fix non-compound alloc fallback with memcg
-  // accounting"), first in 7.4, with no stable backport. Fragmentation
-  // is transient, so retry -ENOMEM a bounded number of times; every other
-  // result returns at once. Remove this retry once every host runs 7.4 or
-  // later.
+  // accounting"), in 7.3.9 and 7.4. Fragmentation is transient, so retry
+  // -ENOMEM a bounded number of times; every other result returns at once.
+  // Remove this retry once every host runs 7.3.9 or later.
   static constexpr uint32_t ringInitENOMEMRetryDelaysMs[] = {1, 2, 4, 8, 16};
 
   template <typename Init, typename Pause>
@@ -3433,7 +3509,7 @@ public:
                 {
                   RecvmsgMultishoter *shoter = shoterIt->second;
                   BufferRing& bufferRing = bufferRingsByBgid[shoter->bgid];
-                  buffer = bufferRing.bufferAtIndex(cqe->flags >> IORING_CQE_BUFFER_SHIFT);
+                  buffer = bufferRing.receivedBy(cqe);
                   message = io_uring_recvmsg_validate(buffer, cqe->res, &shoter->msgh);
                   if (message == nullptr && cqe->res >= 0)
                   {
