@@ -29,10 +29,14 @@
 namespace {
 int nextOpenError = TDB_SUCCESS;
 int nextAdvanceError = TDB_SUCCESS;
+int nextBeginError = TDB_SUCCESS;
+int nextGetError = TDB_SUCCESS;
 }
 
 extern "C" int __real_tidesdb_iter_new(tidesdb_txn_t *, tidesdb_column_family_t *, tidesdb_iter_t **);
 extern "C" int __real_tidesdb_iter_next(tidesdb_iter_t *);
+extern "C" int __real_tidesdb_txn_begin(tidesdb_t *, tidesdb_txn_t **);
+extern "C" int __real_tidesdb_txn_get(tidesdb_txn_t *, tidesdb_column_family_t *, const uint8_t *, size_t, uint8_t **, size_t *);
 
 extern "C" int __wrap_tidesdb_iter_new(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, tidesdb_iter_t **iter)
 {
@@ -44,6 +48,19 @@ extern "C" int __wrap_tidesdb_iter_next(tidesdb_iter_t *iter)
 {
   const int error = std::exchange(nextAdvanceError, TDB_SUCCESS);
   return error == TDB_SUCCESS ? __real_tidesdb_iter_next(iter) : error;
+}
+
+extern "C" int __wrap_tidesdb_txn_begin(tidesdb_t *db, tidesdb_txn_t **txn)
+{
+  const int error = std::exchange(nextBeginError, TDB_SUCCESS);
+  return error == TDB_SUCCESS ? __real_tidesdb_txn_begin(db, txn) : error;
+}
+
+extern "C" int __wrap_tidesdb_txn_get(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, const uint8_t *key, size_t keySize,
+                                      uint8_t **value, size_t *valueSize)
+{
+  const int error = std::exchange(nextGetError, TDB_SUCCESS);
+  return error == TDB_SUCCESS ? __real_tidesdb_txn_get(txn, cf, key, keySize, value, valueSize) : error;
 }
 #endif
 
@@ -304,6 +321,20 @@ int main()
     EXPECT_FALSE(suite, db.listValues("cohorts"_ctv, values, &failure));
     EXPECT_TRUE(suite, values.empty());
     EXPECT_TRUE(suite, failure == "tidesdb_iter_next failed: i/o error (-4)"_ctv);
+
+    // A briefly locked source is read again; any other error is final.
+    String value;
+    nextBeginError = TDB_ERR_LOCKED;
+    nextGetError = TDB_ERR_LOCKED;
+    EXPECT_TRUE(suite, db.read("cohorts"_ctv, "a"_ctv, value, &failure));
+    EXPECT_TRUE(suite, value == "first"_ctv);
+    nextGetError = TDB_ERR_IO;
+    EXPECT_FALSE(suite, db.read("cohorts"_ctv, "a"_ctv, value, &failure));
+    EXPECT_TRUE(suite, value.empty());
+    EXPECT_TRUE(suite, failure == "tidesdb read failed: i/o error (-4)"_ctv);
+    nextBeginError = TDB_ERR_IO;
+    EXPECT_FALSE(suite, db.read("cohorts"_ctv, "a"_ctv, value, &failure));
+    EXPECT_TRUE(suite, failure == "tidesdb_txn_begin failed: i/o error (-4)"_ctv);
   }
 #endif
   {

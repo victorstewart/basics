@@ -420,41 +420,45 @@ public:
       return false;
     }
 
-    tidesdb_txn_t *txn = nullptr;
-    int rc = tidesdb_txn_begin(db, &txn);
-    if (rc != TDB_SUCCESS)
-    {
-      String message;
-      message.snprintf<"tidesdb_txn_begin failed: {} ({itoa})"_ctv>(String(describeError(rc)), rc);
-      setFailure(failure, message);
-      return false;
-    }
-
+    // As in listValues, a compaction or a spent reader descriptor budget locks a
+    // source only briefly. Read again at a new snapshot instead of failing.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     uint8_t *bytes = nullptr;
     size_t byteCount = 0;
-    rc = tidesdb_txn_get(txn,
-                         columnFamily,
-                         reinterpret_cast<const uint8_t *>(key.data()),
-                         key.size(),
-                         &bytes,
-                         &byteCount);
-
-    (void)tidesdb_txn_rollback(txn);
-    tidesdb_txn_free(txn);
-
-    if (rc != TDB_SUCCESS)
+    for (;;)
     {
-      if (rc == TDB_ERR_NOT_FOUND)
+      tidesdb_txn_t *txn = nullptr;
+      bool began = false;
+      int rc = tidesdb_txn_begin(db, &txn);
+      if (rc == TDB_SUCCESS)
+      {
+        began = true;
+        rc = tidesdb_txn_get(txn,
+                             columnFamily,
+                             reinterpret_cast<const uint8_t *>(key.data()),
+                             key.size(),
+                             &bytes,
+                             &byteCount);
+        (void)tidesdb_txn_rollback(txn);
+        tidesdb_txn_free(txn);
+      }
+      if (rc == TDB_SUCCESS) break;
+      if (rc == TDB_ERR_LOCKED && std::chrono::steady_clock::now() < deadline)
+      {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        continue;
+      }
+
+      if (began && rc == TDB_ERR_NOT_FOUND)
       {
         setFailure(failure, "record not found");
       }
       else
       {
         String message;
-        message.snprintf<"tidesdb read failed: {} ({itoa})"_ctv>(String(describeError(rc)), rc);
+        message.snprintf<"{} failed: {} ({itoa})"_ctv>(String(began ? "tidesdb read" : "tidesdb_txn_begin"), String(describeError(rc)), rc);
         setFailure(failure, message);
       }
-
       return false;
     }
 

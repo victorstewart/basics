@@ -349,7 +349,8 @@ if (BASICS_ENABLE_TIDESDB)
   _basics_add_test_executable(basics_tidesdb_durability_tests tests/tidesdb_durability_tests.cpp)
   if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(basics_tidesdb_durability_tests PRIVATE
-      "LINKER:--wrap=tidesdb_iter_new" "LINKER:--wrap=tidesdb_iter_next")
+      "LINKER:--wrap=tidesdb_iter_new" "LINKER:--wrap=tidesdb_iter_next"
+      "LINKER:--wrap=tidesdb_txn_begin" "LINKER:--wrap=tidesdb_txn_get")
   endif()
 endif()
 _basics_add_test_executable(basics_linux_integration_tests tests/linux_integration_tests.cpp)
