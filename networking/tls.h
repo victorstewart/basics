@@ -27,6 +27,23 @@ protected:
     return wbio;
   }
 
+  // An empty BIO keeps no more than this. The handshake or one large message
+  // would otherwise hold several KB for as long as the connection is open.
+  static constexpr size_t emptyBIOKeepBytes = 1024;
+
+  static void shrinkEmptyBIO(BIO *bio)
+  {
+    BUF_MEM *held = nullptr;
+    if (BIO_ctrl_pending(bio) > 0 || BIO_get_mem_ptr(bio, &held) != 1 || held == nullptr || held->max <= emptyBIOKeepBytes)
+    {
+      return;
+    }
+    if (BUF_MEM *empty = BUF_MEM_new())
+    {
+      BIO_set_mem_buf(bio, empty, BIO_CLOSE);
+    }
+  }
+
   BIO *rbio = nullptr;
   BIO *wbio = nullptr;
   SSL_CTX *tlsctx = nullptr;
@@ -459,6 +476,8 @@ public:
         }
 
       } while (BIO_ctrl_pending(rbio) > 0);
+
+      shrinkEmptyBIO(rbio);
     }
 
     nEncryptedBytesToSend = wBuffer.size();
@@ -569,6 +588,8 @@ public:
         }
 
       } while (BIO_ctrl_pending(wbio) > 0 || SSL_has_pending(ssl));
+
+      shrinkEmptyBIO(wbio);
     }
 
     return true;
