@@ -451,6 +451,39 @@ void expectBaseDeleteReleasesWholeStream(TestSuite& suite)
   EXPECT_EQ(suite, OwningAegisStream::freedBytes, sizeof(OwningAegisStream));
 }
 
+static void testStreamBufferReleasesConsumedCapacity(TestSuite& suite)
+{
+  StreamBuffer buffer;
+  std::string sent;
+  for (uint32_t index = 0; index < 100'000; ++index) sent.push_back(char('a' + index % 23));
+  buffer.append(sent.data(), 1'000);
+  buffer.append(sent.data() + 1'000, sent.size() - 1'000);
+  const uint64_t heldAtStart = buffer.heldBytes();
+  EXPECT_TRUE(suite, heldAtStart >= sent.size());
+
+  // The kernel still reads the bytes of a queued send.
+  buffer.noteSendQueued();
+  buffer.consume(90'000, true);
+  buffer.releaseConsumedCapacityAbove(4'096);
+  EXPECT_EQ(suite, buffer.heldBytes(), heldAtStart);
+  buffer.noteSendCompleted();
+
+  buffer.releaseConsumedCapacityAbove(4'096);
+  EXPECT_EQ(suite, buffer.heldBytes(), uint64_t(16'384));
+  EXPECT_TRUE(suite, buffer.outstandingBytes() == 10'000 && std::memcmp(buffer.pHead(), sent.data() + 90'000, 10'000) == 0);
+
+  buffer.append("tail", 4);
+  buffer.consume(9'000, true);
+  buffer.releaseConsumedCapacityAbove(4'096);
+  EXPECT_EQ(suite, buffer.heldBytes(), uint64_t(2'048));
+  EXPECT_TRUE(suite, buffer.outstandingBytes() == 1'004 && std::memcmp(buffer.pHead(), sent.data() + 99'000, 1'000) == 0 &&
+                         std::memcmp(buffer.pHead() + 1'000, "tail", 4) == 0);
+  buffer.consume(1'004, true);
+  EXPECT_EQ(suite, buffer.outstandingBytes(), uint64_t(0));
+  buffer.append("again", 5);
+  EXPECT_TRUE(suite, buffer.outstandingBytes() == 5 && std::memcmp(buffer.pHead(), "again", 5) == 0);
+}
+
 static void testStreamBufferGrowsInBlocks(TestSuite& suite)
 {
   const std::string piece(500, 'x');
@@ -557,6 +590,7 @@ int main()
   TestSuite suite;
 
   testStreamBufferPreservesHeadAcrossGrowth(suite);
+  testStreamBufferReleasesConsumedCapacity(suite);
   testStreamBufferDoesNotReplayQueuedBytesAfterGrowth(suite);
   testStreamBufferPreservesConstructSerializedPayloadAcrossGrowth(suite);
   testCleartextFramingAndRangeExtraction(suite);
