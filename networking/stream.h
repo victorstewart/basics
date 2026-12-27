@@ -237,6 +237,18 @@ public:
     StreamBase::reset();
   }
 
+  // Room for the rest of a message whose size has arrived. A type that peers
+  // choose the size of can name the most to reserve on their word alone.
+  template <typename MessageType>
+  void reserveForMessage(uint32_t messageSize)
+  {
+    if constexpr (requires { MessageType::maxUnreceivedReserveBytes; })
+    {
+      messageSize = std::min<uint32_t>(messageSize, MessageType::maxUnreceivedReserveBytes);
+    }
+    rBuffer.reserve(messageSize);
+  }
+
   template <typename MessageType, typename Dispatch>
   bool extractMessages(Dispatch&& dispatch, bool consumeAfterDispatch, uint32_t maxCount, uint32_t minSize, uint32_t maxSize, bool& failed)
   {
@@ -269,7 +281,7 @@ public:
 
         if (availableBytes < wireHeaderBytes)
         {
-          rBuffer.reserve(messageSize);
+          reserveForMessage<MessageType>(messageSize);
           break;
         }
 
@@ -307,7 +319,7 @@ public:
 
       if (messageSize > availableBytes)
       {
-        rBuffer.reserve(messageSize);
+        reserveForMessage<MessageType>(messageSize);
         break;
       }
 

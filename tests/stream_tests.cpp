@@ -223,6 +223,32 @@ static void testPartialAndMalformedHeadersFailClosed(TestSuite& suite)
   EXPECT_TRUE(suite, failed);
 }
 
+static void testClaimedSizeReservesLittle(TestSuite& suite)
+{
+  // Only the header of an 8 MB message has arrived.
+  static constexpr uint32_t claimed = 8 * 1024 * 1024;
+  auto reservedFor = [&]<typename MessageType>(MessageType *) -> uint64_t {
+    Stream stream;
+    String head;
+    if constexpr (std::is_same_v<MessageType, NetworkMessage>)
+    {
+      NetworkMessage::appendEcho(head, StreamTestTopic::first, uint64_t(1));
+    }
+    else
+    {
+      head = makeEchoMessage(StreamTestTopic::first);
+    }
+    memcpy(head.data(), &claimed, sizeof(claimed));
+    stream.rBuffer.append(head);
+    bool failed = true;
+    stream.extractMessages<MessageType>([](MessageType *) -> void {}, false, UINT32_MAX, 16, UINT32_MAX, failed);
+    EXPECT_FALSE(suite, failed);
+    return stream.rBuffer.reservedBytes();
+  };
+  EXPECT_TRUE(suite, reservedFor(static_cast<NetworkMessage *>(nullptr)) < 2 * NetworkMessage::maxUnreceivedReserveBytes);
+  EXPECT_TRUE(suite, reservedFor(static_cast<Message *>(nullptr)) >= claimed);
+}
+
 static void testExtractMessageRangeReportsOverflow(TestSuite& suite)
 {
   Stream stream;
@@ -535,6 +561,7 @@ int main()
   testStreamBufferPreservesConstructSerializedPayloadAcrossGrowth(suite);
   testCleartextFramingAndRangeExtraction(suite);
   testPartialAndMalformedHeadersFailClosed(suite);
+  testClaimedSizeReservesLittle(suite);
   testExtractMessageRangeReportsOverflow(suite);
   testAegisEncryptDecryptAndLayout(suite);
   testAegisMalformedFramesAndTimestampSidecar(suite);

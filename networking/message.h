@@ -510,6 +510,8 @@ struct alignas(16) NetworkMessageBase : MessageBase<header_size> {
 
 struct alignas(16) NetworkMessage : NetworkMessageBase<16> {
   static constexpr uint32_t headerBytes = 16;
+  // Sent by devices, so a claimed size alone reserves no more than this.
+  static constexpr uint32_t maxUnreceivedReserveBytes = 64 * 1024;
   uint8_t args[];
 
   bool isEcho(void)
