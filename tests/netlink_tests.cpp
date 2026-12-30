@@ -607,7 +607,7 @@ static void testAsyncFlushBoundsAndDelayedOutOfOrderAcks(TestSuite& suite)
 
     // Count only callbacks after both requests arrived. A blocking flush
     // also blocks the Ring's guard, so the peer must be able to break the
-    // deadlock itself. Send the replies even on timeout and fail after join.
+    // deadlock itself. Reply even on timeout so completion can report the failure.
     const auto initialSamples = scenario.samples.load();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (scenario.samples.load() - initialSamples < 30 && std::chrono::steady_clock::now() < deadline)
